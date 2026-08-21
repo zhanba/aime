@@ -1,6 +1,7 @@
 import AimePinyin
 import AimeUI
 import AimeXPC
+import Carbon.HIToolbox
 import Cocoa
 import InputMethodKit
 
@@ -55,6 +56,9 @@ class AimeInputController: IMKInputController {
     /// 本地 LLM 置顶仲裁降级：true 时 AI 候选后置且不作组合区预览（句首选顶上）。
     /// 与 .demote 分开存：语音消歧路径的 .demote 仍要占用预览（声调信息更足）。
     private var llmTopDemoted = false
+    /// 当前 llmConversion 来自本地约束解码（而非云端/语音）。本地候选逐字来自拼音
+    /// 格子，句级备选与首选一样免回验；云端是自由生成，备选仍必须过 PinyinVerifier。
+    private var llmIsLocal = false
     private var convertedFor = ""
     private var debounceTask: Task<Void, Never>?
 
@@ -192,6 +196,18 @@ class AimeInputController: IMKInputController {
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event else { return false }
 
+        // 安全输入模式（密码框：Keychain 弹窗/浏览器密码域/sudo GUI）：系统置起
+        // SecureEventInput，输入法必须整体让位——组句会把密码字符收进 rawBuffer/
+        // recentCommitted/日志，标点映射会把 "." 改写成 "。" 毁掉密码，候选栏还会
+        // 在系统对话框旁凭错位的光标矩形画出来（2026-07-27 Keychain 截图错例）。
+        // 残留组合静默清掉（不上屏：残句进密码框等于泄露），语音热键同样不响应，
+        // 此后所有按键原样放行，也不进上屏缓冲。
+        if IsSecureEventInputEnabled() {
+            if voiceRecording { cancelVoice() }
+            if isComposing || predicting || translationPhase != .none { resetAll() }
+            return false
+        }
+
         // 语音热键：右 Option（keyCode 61）按住/松开
         if event.type == .flagsChanged {
             if event.keyCode == 61 {
@@ -318,6 +334,12 @@ class AimeInputController: IMKInputController {
                     rawBuffer.append(char)
                     refresh()
                     return true
+                }
+                // 标点上屏=默默接受了当前预览，是最常见的整句正例信号，同样进埋点
+                if !rawBuffer.isEmpty {
+                    PinyinLog.log(
+                        "上屏 \(rawBuffer) → \(currentPreview) 预览随标点[\(currentPreview == llmConversion?.best ? "AI" : "句")]"
+                            + " 上下文「\(localEngineContext().suffix(16))」")
                 }
                 if SharedConfig.chinesePunctuation {
                     commitFinal(confirmedText + currentPreview + Self.punctuationMap[characters]!)
@@ -464,6 +486,7 @@ class AimeInputController: IMKInputController {
                 convertedFor = rawBuffer
                 llmVerdict = verdict
                 llmTopDemoted = false
+                llmIsLocal = false
                 rebuildCandidates()
                 updateMarkedText()
                 // 成功反馈就是组合区文本本身，浮层安静收起；只有异常才停留提示
@@ -693,6 +716,7 @@ class AimeInputController: IMKInputController {
         llmConversion = nil
         convertedFor = ""
         llmTopDemoted = false
+        llmIsLocal = false
         debounceTask?.cancel()
     }
 
@@ -849,7 +873,8 @@ class AimeInputController: IMKInputController {
                 case .pass:
                     list.append(Candidate(text: conversion.best, kind: .llmBest, typedLength: nil))
                     if let alternative = conversion.alternative,
-                       PinyinVerifier.verify(candidate: alternative, segments: engineResult?.segments ?? []) == .pass {
+                       llmIsLocal || PinyinVerifier.verify(
+                           candidate: alternative, segments: engineResult?.segments ?? []) == .pass {
                         list.append(Candidate(text: alternative, kind: .llmAlternative, typedLength: nil))
                     }
                 case .demote, .reject:
@@ -867,6 +892,13 @@ class AimeInputController: IMKInputController {
                     list.append(Candidate(text: alternative, kind: .localSentence, typedLength: nil))
                 }
             }
+            // 仲裁后置的 AI 候选：排句候选之后、词候选之前。原先排在最多 16 条词
+            // 候选之后＝必然掉出第 1 页，"后置"实际成了"隐藏"（chuang：AI 解对的
+            // 「床」直接不可见）。后置的本意只是不置顶，不是不展示。
+            if !abbrLeads, llmFresh, llmVerdict == .demote, let best = llmConversion?.best,
+               !list.contains(where: { $0.text == best }) {
+                list.append(Candidate(text: best, kind: .llmBest, typedLength: nil))
+            }
             var emojiBudget = 2
             for word in engineResult?.wordCandidates.prefix(16) ?? [] {
                 // 词本身可能与 AI/整句候选重复而不再展示，但 emoji 仍要出
@@ -882,11 +914,8 @@ class AimeInputController: IMKInputController {
                     }
                 }
             }
-            if llmFresh, llmVerdict == .demote, let best = llmConversion?.best {
-                list.append(Candidate(text: best, kind: .llmBest, typedLength: nil))
-            }
-            // 简拼领先时后置的 AI 候选（过验才展示）
-            if abbrLeads, llmFresh, llmVerdict == .pass, let best = llmConversion?.best,
+            // 简拼领先时后置的 AI 候选（过验才展示；仲裁后置的也走这里，双重后置取更后）
+            if abbrLeads, llmFresh, llmVerdict != .reject, let best = llmConversion?.best,
                !list.contains(where: { $0.text == best }) {
                 list.append(Candidate(text: best, kind: .llmBest, typedLength: nil))
             }
@@ -944,6 +973,7 @@ class AimeInputController: IMKInputController {
     private func selectCandidate(at index: Int) {
         guard index >= 0, index < candidates.count else { return }
         let candidate = candidates[index]
+        logSelection(candidate, index: index)
         switch candidate.kind {
         case .llmBest, .llmAlternative, .localSentence, .raw:
             commitFinal(confirmedText + candidate.text)
@@ -956,6 +986,23 @@ class AimeInputController: IMKInputController {
             partialConfirm(candidate)
         case .prediction:
             commitPrediction(candidate.text)
+        }
+    }
+
+    /// 上屏埋点：与「解码」行成对（同一 rawBuffer 可关联），记录用户实际选择——
+    /// 真实分布评测集的标注来源。评测闭环此前只照得到七套人造集，而线上 43% 的
+    /// 带上下文解码含英文混排、评测集为 0，bug 反复出现的根因就是这个分布偏移。
+    /// 只记拼音组合态的选择；联想/翻译/emoji 与整句评测无关不记。
+    private func logSelection(_ candidate: Candidate, index: Int) {
+        guard !rawBuffer.isEmpty else { return }
+        switch candidate.kind {
+        case .llmBest, .llmAlternative, .localSentence, .word, .raw:
+            let tag = candidate.tag.isEmpty ? "词" : candidate.tag
+            PinyinLog.log(
+                "上屏 \(rawBuffer) → \(candidate.text) 第\(index + 1)条[\(tag)]"
+                    + " 上下文「\(localEngineContext().suffix(16))」")
+        case .emoji, .prediction, .translation, .translationSource:
+            break
         }
     }
 
@@ -1065,8 +1112,12 @@ class AimeInputController: IMKInputController {
     /// 信息，裸 LM 概率偏向高频字组合（dingbu→丁不 压过 顶部），结果不在句引擎
     /// beam 前 2 名就后置——短词集零错杀且救回全部人名拆分错例。长句或有上下文
     /// 不设门禁：LLM 整句收益大量来自 beam 之外（全集门禁 84.1%→63.6%，不可行）。
+    /// 门禁条件按"解码器实际吃到的上下文"判，不是字符串非空：纯 ASCII 前文对解码
+    /// 等同于无上下文，若按非空放行就会把裸解结果直接顶上去（shandiao→「单调」置顶）。
+    /// 调用方已把残片上下文（无两个连续汉字）折算成空串传入，与真正喂给解码器的
+    /// 内容一致（见 convertNow 的 decodeContext）。
     private func shouldDemoteLocalTop(_ sentence: String, context: String) -> Bool {
-        guard context.isEmpty, let engineResult else { return false }
+        guard !Self.hasDecodableContext(context), let engineResult else { return false }
         let syllableCount = engineResult.segments.reduce(0) { sum, segment in
             if case .pinyin(let syllables) = segment.kind { return sum + syllables.count }
             return sum
@@ -1083,18 +1134,36 @@ class AimeInputController: IMKInputController {
         // 屏蔽应用限制；成功即替代云端，失败静默降级到下面的云端路径
         if SharedConfig.localLLMEnabled, Self.daemonAvailable {
             let fuzzyIDs = Array(SharedConfig.loadLLMConfig(includeAPIKey: false).enabledFuzzyRuleIDs)
-            // 上下文条件解码：推理纯本地，但读屏/缓冲尊重按应用屏蔽；已确认段始终可用
-            let localContext = typingContext()
-            if let sentence = await Self.daemonClient.convertPinyin(
+            // 上下文条件解码：推理纯本地，但读屏/缓冲尊重按应用屏蔽；已确认段始终可用。
+            // 必须用组合开始时的读屏缓存（与本地引擎同源）：转换发生在组合中途，此刻
+            // 宿主输入框里躺着我们自己的 marked text，现读屏会把正在打的拼音错乱地
+            // 读回来（「，oukoabd」= baokuo 的自回声），白占 24 字符上下文窗口。
+            let localContext = localEngineContext()
+            // 残片上下文（凑不出两个连续汉字）按裸解处理：不喂解码器，
+            // 同时让下面的短输入置顶仲裁生效（脏上下文比无上下文更毒）。
+            let decodeContext = Self.hasQualityContext(localContext) ? localContext : nil
+            // 取 2 条：评测（2026-07-25，三套整句集）显示正确答案落在第 2 条能再拿
+            // +2.0~4.5pp（调参 84.1→88.6、开发 68.1→72.3、盲测 66.0→68.0），第 3 条
+            // 起边际趋零（+0~0.8pp），不值候选栏一格。两条同出一次 beam，无额外延迟。
+            let sentences = await Self.daemonClient.convertPinyinTopK(
                 raw: snapshot, fuzzyRuleIDs: fuzzyIDs,
-                context: localContext.isEmpty ? nil : localContext),
-               !sentence.isEmpty {
+                context: decodeContext, limit: 2)
+            if let sentence = sentences.first, !sentence.isEmpty {
                 guard snapshot == rawBuffer, !voiceRecording else { return }
-                llmConversion = PinyinConversion(best: sentence)
+                let alternative = sentences.dropFirst().first.flatMap {
+                    $0.isEmpty || $0 == sentence ? nil : $0
+                }
+                llmConversion = PinyinConversion(best: sentence, alternative: alternative)
+                llmIsLocal = true
                 convertedFor = snapshot
                 // 约束解码逐字来自拼音格子，读音免回验；但短输入无上下文时置顶要过仲裁
-                llmTopDemoted = shouldDemoteLocalTop(sentence, context: localContext)
+                llmTopDemoted = shouldDemoteLocalTop(sentence, context: decodeContext ?? "")
                 llmVerdict = llmTopDemoted ? .demote : .pass
+                PinyinLog.log(
+                    "解码 \(snapshot) → \(sentence)\(alternative.map { "｜" + $0 } ?? "")"
+                        + " 上下文「\(localContext.suffix(16))」"
+                        + (decodeContext == nil ? "(无可信汉字=裸解)" : "")
+                        + (llmTopDemoted ? " 置顶后置" : ""))
                 guard translationPhase == .none else { return }
                 guard page == 0, highlighted == 0 else { return }
                 rebuildCandidates()
@@ -1107,7 +1176,8 @@ class AimeInputController: IMKInputController {
         guard !SharedConfig.pureLocalMode, !clientBlocked else { return }
         let config = SharedConfig.loadLLMConfig()
         guard !config.apiKey.isEmpty else { return }
-        let context = typingContext()
+        // 与本地路径同理：组合中途现读屏会读回自己的 marked text，用组合开始的缓存
+        let context = localEngineContext()
         do {
             let result = try await PinyinConverter().convert(
                 raw: snapshot,
@@ -1124,6 +1194,7 @@ class AimeInputController: IMKInputController {
                 candidate: result.best, segments: engineResult?.segments ?? []
             )
             llmTopDemoted = false
+            llmIsLocal = false
             // 翻译态中只存结果不动 UI（避免打断译文候选浏览），退出翻译态时自然生效
             guard translationPhase == .none else { return }
             // 用户已在候选栏翻页/移动高亮：不得重排——编号→词的映射在眼前变化
@@ -1162,28 +1233,87 @@ class AimeInputController: IMKInputController {
         }
     }
 
-    /// 打字/语音共用的光标前文：读屏优先，读不到（应用不支持或被屏蔽）用最近上屏缓冲兜底，
+    /// 语音路径的光标前文：读屏优先，读不到（应用不支持或被屏蔽）用最近上屏缓冲兜底，
     /// 再接当前组合的已确认段。屏蔽应用内读屏与缓冲都不用（缓冲可能含该应用内的敏感输入），
-    /// 只保留已确认段。
+    /// 只保留已确认段。拼音转换路径不要用这个——组合中途现读屏会读回自己的
+    /// marked text，改用 localEngineContext 的组合开始缓存。
     private func typingContext() -> String {
         guard !clientBlocked else { return confirmedText }
-        var before = contextBeforeCursor() ?? ""
-        if before.isEmpty { before = recentCommitted }
-        return before + confirmedText
+        return resolvedCursorPrefix() + confirmedText
     }
 
-    /// 本地引擎的光标前文：与 typingContext 同源，但读屏 IPC 不能进逐键路径
-    /// （refresh 每键都跑），每次组合只读一次并缓存；组合期间光标不动，缓存不会失真。
-    /// 组合结束（resetAll）失效。屏蔽应用同样只留已确认段——gram 查询纯本地，
-    /// 但缓存可能含该应用内的敏感前文，与 LLM 路径同一口径最省心。
+    /// 读屏优先，读不到**或读到的前文凑不出两个连续汉字**时退回最近上屏缓冲。
+    /// 后半条是 2026-07-26 的修复：终端类宿主（Claude Code TUI 所在的终端）会返回
+    /// 提示符/组合区拼音这类纯 ASCII 串——对本地解码是零信息（encodeContext 只收
+    /// CJK 词元，其余字符跳过），却"非空"，于是既顶掉了真正带汉字的上屏缓冲，又骗过
+    /// 下游一切「上下文为空」的判断。实测 shandiao 在该路径下裸解成「单调」（正解
+    /// 「删掉」跌出前 6），补上前文后首选即「删掉」。
+    /// 门槛从"≥1 汉字"提到"≥2 连续汉字"是 2026-07-30 的修复：URL/代码为主的前文
+    /// 常只剩散落的单个汉字（Lark 文档「自slack等），…」→ 自/等），这种残片喂给
+    /// 解码器的先验比无上下文更毒（baokuo→「保扩」压过 beam 正解「包括」），
+    /// 又因"非空"骗过置顶仲裁的无上下文门。散字视同读不到，退回缓冲。
+    private func resolvedCursorPrefix() -> String {
+        let screen = contextBeforeCursor() ?? ""
+        if Self.hasQualityContext(screen) {
+            // 读屏×缓冲交叉验证（2026-07-27 qishi→期是）：Electron 类宿主的
+            // attributedSubstring 不止会返回空/纯 ASCII，还会返回头尾拼接的非连续
+            // 脏文本（「为啥codex总是认为本机…登录失效？」读成「为啥codex总是认
+            // 失效？」）——含汉字，骗过上面的判断，顶掉内容正确的缓冲；残句还让
+            // 「失效期是」成为模型眼里的自然续写，脏上下文比无上下文更毒。
+            // 缓冲是 IME 亲手上屏的 ground truth：诚实的读屏与缓冲必有一方是另一方
+            // 的后缀（按解码器真正吃到的 CJK 序列比——ASCII/标点两边口径不一致，
+            // 且 encodeContext 本就丢弃）。互不为后缀＝读屏损坏，信缓冲；一致仍用
+            // 读屏——它通常更长（含缓冲清空/封顶前的更早前文）。
+            let screenCJK = Self.decodableChars(screen)
+            let bufferCJK = Self.decodableChars(recentCommitted)
+            if !bufferCJK.isEmpty, !screenCJK.hasSuffix(bufferCJK), !bufferCJK.hasSuffix(screenCJK) {
+                PinyinLog.log("读屏与缓冲不一致，改用缓冲 读屏「\(screen.suffix(16))」缓冲「\(recentCommitted.suffix(16))」")
+                return recentCommitted
+            }
+            return screen
+        }
+        if Self.hasDecodableContext(recentCommitted) { return recentCommitted }
+        return screen.isEmpty ? recentCommitted : screen
+    }
+
+    /// 本地约束解码真正吃得到的上下文＝至少有一个汉字（见 encodeContext）。
+    private static func hasDecodableContext(_ text: String) -> Bool {
+        text.contains(where: \.isChineseCharacter)
+    }
+
+    /// 上下文可信门槛＝至少两个**连续**汉字。孤立单字多半是 URL/代码缝隙里的
+    /// 残片，连一个 bigram 都凑不出，作先验只有毒性（见 resolvedCursorPrefix）。
+    private static func hasQualityContext(_ text: String) -> Bool {
+        var run = 0
+        for char in text {
+            if char.isChineseCharacter {
+                run += 1
+                if run >= 2 { return true }
+            } else {
+                run = 0
+            }
+        }
+        return false
+    }
+
+    /// 交叉验证用口径：只留汉字（与 encodeContext 实际编码的内容对齐）。
+    private static func decodableChars(_ text: String) -> String {
+        String(text.filter(\.isChineseCharacter))
+    }
+
+    /// 拼音路径（本地引擎 + 本地/云端 LLM 转换）共用的光标前文：与 typingContext
+    /// 同源，但每次组合只在开始时读一次屏并缓存——一是读屏 IPC 不能进逐键路径
+    /// （refresh 每键都跑），二是组合中途输入框里躺着我们自己的 marked text，现读
+    /// 会把正在打的拼音错乱地读回来（「，oukoabd」）。首键 refresh 先于
+    /// updateMarkedText 填缓存，拿到的是干净的组合前前文；组合期间光标不动，
+    /// 缓存不会失真。组合结束（resetAll）失效。屏蔽应用同样只留已确认段——
+    /// gram 查询纯本地，但缓存可能含该应用内的敏感前文，各路径同一口径最省心。
     private var screenContextCache: String?
 
     private func localEngineContext() -> String {
         guard !clientBlocked else { return confirmedText }
         if screenContextCache == nil {
-            var before = contextBeforeCursor() ?? ""
-            if before.isEmpty { before = recentCommitted }
-            screenContextCache = before
+            screenContextCache = resolvedCursorPrefix()
         }
         return (screenContextCache ?? "") + confirmedText
     }

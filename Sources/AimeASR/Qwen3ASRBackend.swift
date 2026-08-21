@@ -1,4 +1,5 @@
 import AVFoundation
+import MLX
 import Qwen3ASR
 import SpeechVAD
 
@@ -33,9 +34,20 @@ actor Qwen3Inference {
     private var model: Qwen3ASRModel?
     private var loadedModelID: String?
     private var vad: SileroVADModel?
+    private var lastUsed = Date()
+    private var idleWatchdog: Task<Void, Never>?
+
+    /// 闲置超过该时长就卸载模型释放显存（1.7B-8bit 约 2GB wired）。
+    /// 下次录音 start 的自愈加载会重载（页缓存热时 ~0.5s，藏进 prepare 窗口）。
+    /// 录音进行中 partial 循环持续 transcribe，lastUsed 一直新鲜，不会被误卸。
+    private static let idleUnloadTimeout: TimeInterval = 30 * 60
 
     func load(modelID: String, progressHandler: @escaping (Double, String) -> Void) async throws {
+        lastUsed = Date()
         if loadedModelID == modelID, model != nil { return }
+        // MLX 默认不设 buffer 缓存上限，释放的中间张量全部滞留缓存池，
+        // 流式推理下 IOAccelerator 占用只增不减；256MB 足够 partial 间复用。
+        Memory.cacheLimit = 256 * 1024 * 1024
         DiagLog.log("加载模型 \(modelID)")
         model = nil // 先释放旧模型再加载，避免两份权重同时驻留
         loadedModelID = nil
@@ -48,6 +60,28 @@ actor Qwen3Inference {
         model = loaded
         loadedModelID = modelID
         DiagLog.log("模型加载完成 \(modelID)")
+        startIdleWatchdog()
+    }
+
+    private func startIdleWatchdog() {
+        guard idleWatchdog == nil else { return }
+        idleWatchdog = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 60 * 1_000_000_000)
+                guard let self else { return }
+                await self.unloadIfIdle()
+            }
+        }
+    }
+
+    private func unloadIfIdle() {
+        guard model != nil, Date().timeIntervalSince(lastUsed) >= Self.idleUnloadTimeout else { return }
+        model = nil
+        loadedModelID = nil
+        Memory.clearCache()
+        DiagLog.log(String(format: "闲置超 %d 分钟，卸载 ASR 模型（剩余显存 active=%dMB cache=%dMB）",
+                           Int(Self.idleUnloadTimeout / 60),
+                           Memory.activeMemory >> 20, Memory.cacheMemory >> 20))
     }
 
     /// VAD 模型很小（~2MB），加载失败不阻塞 ASR（退化为不修剪）。
@@ -68,6 +102,7 @@ actor Qwen3Inference {
     /// ~100–200ms，正好藏进首轮 partial 的等待窗口，保证首字不吃冷启动成本。
     func warmup() {
         guard let model else { return }
+        lastUsed = Date()
         let began = Date()
         _ = model.transcribe(
             audio: [Float](repeating: 0, count: 4800),
@@ -81,6 +116,7 @@ actor Qwen3Inference {
 
     func transcribe(samples: [Float], language: String?, context: String?) throws -> String {
         guard let model else { throw AimeError.transcriberNotReady }
+        lastUsed = Date()
         return model.transcribe(
             audio: samples,
             sampleRate: 16000,
@@ -94,6 +130,7 @@ actor Qwen3Inference {
     /// VAD 不可用时原样返回（不修剪也不拦截）。
     func vadTrim(samples: [Float], threshold: Float = 0.5, paddingSeconds: Double = 0.25) -> [Float]? {
         guard let vad else { return samples }
+        lastUsed = Date()
         vad.resetState()
         let chunkSize = SileroVADModel.chunkSize
         var firstSpeech: Int?

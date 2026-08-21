@@ -3,6 +3,7 @@ import AimeLocalLLM
 import AimePinyin
 import AimeXPC
 import Foundation
+import MLX
 
 /// aime-daemon：模型常驻 + 麦克风采集的推理服务。
 /// launchd（SMAppService LaunchAgent）按需拉起，经 MachService XPC 供 aime.app / 未来的 IME 进程使用。
@@ -95,6 +96,20 @@ final class DaemonService: NSObject, AimeDaemonXPC {
         }
         PinyinLLMService.shared.convert(request, reply: reply)
     }
+
+    func convertPinyinTopK(requestJSON: Data, reply: @escaping (Data?, String?) -> Void) {
+        guard let request = try? JSONDecoder().decode(PinyinConvertRequest.self, from: requestJSON) else {
+            reply(nil, "请求解析失败")
+            return
+        }
+        PinyinLLMService.shared.convertTopK(request) { sentences, error in
+            guard let sentences else {
+                reply(nil, error)
+                return
+            }
+            reply(try? JSONEncoder().encode(PinyinConvertResponse(sentences: sentences)), nil)
+        }
+    }
 }
 
 /// 本地拼音 LLM（形态 A 约束解码）：模型进程级常驻（跨连接共享），
@@ -113,8 +128,26 @@ final class PinyinLLMService {
     private var resourcesMissing = false
     private let lock = NSLock()
     private var latestGeneration = 0
+    private var lastUsed = Date()
+    private var idleWatchdogStarted = false
+
+    /// 闲置超过该时长卸载模型释放显存（1.7B-4bit 约 1GB wired）。
+    /// loadAttempted 一并复位，下次拼音请求走原有懒加载路径重载。
+    private static let idleUnloadTimeout: TimeInterval = 30 * 60
 
     func convert(_ request: PinyinConvertRequest, reply: @escaping (String?, String?) -> Void) {
+        run(request, limit: 1) { sentences, error in reply(sentences?.first, error) }
+    }
+
+    func convertTopK(_ request: PinyinConvertRequest, reply: @escaping ([String]?, String?) -> Void) {
+        run(request, limit: max(1, request.limit ?? 1), reply: reply)
+    }
+
+    /// sentences = nil 表示被挤掉或出错；空数组表示解出但无合法路径。
+    private func run(
+        _ request: PinyinConvertRequest, limit: Int,
+        reply: @escaping ([String]?, String?) -> Void
+    ) {
         lock.lock()
         latestGeneration += 1
         let myGeneration = latestGeneration
@@ -135,10 +168,11 @@ final class PinyinLLMService {
                 reply(nil, self.loadError ?? "本地拼音模型未加载")
                 return
             }
-            let result = decoder.convert(
+            self.lastUsed = Date()
+            let results = decoder.convertTopK(
                 raw: request.raw, fuzzyRuleIDs: Set(request.fuzzyRuleIDs),
-                context: request.context)
-            reply(result?.sentence, nil)
+                context: request.context, limit: limit)
+            reply(results.map(\.sentence), nil)
         }
     }
 
@@ -166,10 +200,34 @@ final class PinyinLLMService {
             decoder.warmup()
             self.decoder = decoder
             NSLog("aime-daemon: 本地拼音 LLM 就绪 %.1fs（%@）", Date().timeIntervalSince(began), modelDir.path)
+            startIdleWatchdogIfNeeded()
         } catch {
             loadError = error.localizedDescription
             NSLog("aime-daemon: 本地拼音 LLM 加载失败: %@", loadError!)
         }
+    }
+
+    /// 每分钟在模型队列上查一次闲置；卸载与推理同队列串行，天然无竞态。
+    private func startIdleWatchdogIfNeeded() {
+        guard !idleWatchdogStarted else { return }
+        idleWatchdogStarted = true
+        scheduleIdleCheck()
+    }
+
+    private func scheduleIdleCheck() {
+        queue.asyncAfter(deadline: .now() + 60) {
+            self.unloadIfIdle()
+            self.scheduleIdleCheck()
+        }
+    }
+
+    private func unloadIfIdle() {
+        guard decoder != nil, Date().timeIntervalSince(lastUsed) >= Self.idleUnloadTimeout else { return }
+        decoder = nil
+        loadAttempted = false
+        loadError = nil
+        Memory.clearCache()
+        NSLog("aime-daemon: 本地拼音 LLM 闲置超 %d 分钟已卸载，下次请求重载", Int(Self.idleUnloadTimeout / 60))
     }
 }
 

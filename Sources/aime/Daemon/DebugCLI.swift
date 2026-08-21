@@ -65,17 +65,20 @@ enum DebugCLI {
         exit(0)
     }
 
-    /// `--pinyin-convert <raw>`：经 XPC 走 daemon 的本地拼音 LLM（首次调用触发模型加载）
+    /// `--pinyin-convert <raw>`：经 XPC 走 daemon 的本地拼音 LLM（首次调用触发模型加载）。
+    /// 走 convertPinyinTopK 打印候选栏实际会拿到的 2 条，顺带验证新 XPC 方法的往返。
     private static func runPinyinConvert(raw: String) {
         let client = DaemonClient()
         let semaphore = DispatchSemaphore(value: 0)
         Task.detached {
             let began = Date()
             let fuzzyIDs = Array(SharedConfig.loadLLMConfig(includeAPIKey: false).enabledFuzzyRuleIDs)
-            if let sentence = await client.convertPinyin(raw: raw, fuzzyRuleIDs: fuzzyIDs) {
-                print("\(raw) → \(sentence)  (\(String(format: "%.2f", Date().timeIntervalSince(began)))s)")
-            } else {
+            let sentences = await client.convertPinyinTopK(
+                raw: raw, fuzzyRuleIDs: fuzzyIDs, limit: 2)
+            if sentences.isEmpty {
                 print("转换失败（daemon 未运行 / 模型未就绪 / 无合法路径，详见 daemon 日志）")
+            } else {
+                print("\(raw) → \(sentences.joined(separator: " | "))  (\(String(format: "%.2f", Date().timeIntervalSince(began)))s)")
             }
             semaphore.signal()
         }

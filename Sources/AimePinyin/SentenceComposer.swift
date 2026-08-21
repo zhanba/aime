@@ -34,6 +34,12 @@ public struct SentenceComposer {
     public var lambda: Double
     /// 单字额外惩罚：抑制"高频单字串"打败整词（8105 字频与词频量纲不同）。
     public var singleCharDamp: Double
+    /// 模糊音路径的整句转移惩罚（2026-07-27 chuang→穿）：hypotheses 的 0.9 可信度折扣
+    /// （log≈−0.1）对词频差近乎无感，开了 uan/uang 后 穿(11449) 靠 2.8 倍词频轻松压过
+    /// 精确匹配的 床(4117)。展示排序（−2.5）与 LLM 侧（fuzzyPenalty=3）早已各自拉开，
+    /// 唯独整句 Viterbi 漏了。按边计（一词一罚），不动 hypotheses 可信度——那份分数
+    /// 也进词候选展示，动了会与展示层的 −2.5 双重惩罚。
+    public var fuzzyEdgePenalty: Double
     /// beam 宽度：每个音节位置保留的（按句面尾部去重后的）最优路径数
     public var beamWidth = 8
     /// 个性化：用户词库衰减评分（词 → 原始分），加成 2·log(1+分) 乘进词边。
@@ -42,7 +48,8 @@ public struct SentenceComposer {
 
     public init(
         lexicon: Lexicon, gram: GramModel? = nil, gramWeight: Double = 0.3,
-        lambda: Double = 16.0, singleCharDamp: Double = 3.0, contextGramWeight: Double = 1.5
+        lambda: Double = 16.0, singleCharDamp: Double = 3.0, contextGramWeight: Double = 1.5,
+        fuzzyEdgePenalty: Double = 3.0
     ) {
         self.lexicon = lexicon
         self.gram = gram
@@ -50,6 +57,7 @@ public struct SentenceComposer {
         self.lambda = lambda
         self.singleCharDamp = singleCharDamp
         self.contextGramWeight = contextGramWeight
+        self.fuzzyEdgePenalty = fuzzyEdgePenalty
     }
 
     /// 每个音节位置的读音假设（正解 + 模糊音 + 漏敲多敲备选，带可信度）
@@ -168,6 +176,7 @@ public struct SentenceComposer {
                 let target = position + edge.syllableCount
                 guard target <= count else { continue }
                 let damp = edge.syllableCount == 1 ? singleCharDamp : 0
+                let fuzz = edge.usedFuzzy ? fuzzyEdgePenalty : 0
                 for (beamIndex, cell) in dp[position].enumerated() {
                     var transition = 0.0
                     if let gram {
@@ -177,7 +186,7 @@ public struct SentenceComposer {
                             context: cell.tail, word: edge.word, isRear: target == count
                         )
                     }
-                    let score = cell.score + edge.score - effectiveLambda - damp + transition
+                    let score = cell.score + edge.score - effectiveLambda - damp - fuzz + transition
                     let tail = String((cell.tail + edge.word).suffix(tailLimit))
                     // 按尾部去重：同尾部只留最高分（后续转移分只看尾部，低分同尾必然被支配）
                     if let existing = dp[target].firstIndex(where: { $0.tail == tail }) {
@@ -240,6 +249,10 @@ public final class PinyinEngine {
     public var singleCharDamp: Double = 3.0 {
         didSet { composer?.singleCharDamp = singleCharDamp }
     }
+    /// 模糊音路径的整句转移惩罚（见 SentenceComposer.fuzzyEdgePenalty）
+    public var fuzzyEdgePenalty: Double = 3.0 {
+        didSet { composer?.fuzzyEdgePenalty = fuzzyEdgePenalty }
+    }
     /// 语法转移分权重（gram 未安装时无效果）
     public var gramWeight: Double = 0.3 {
         didSet { composer?.gramWeight = gramWeight }
@@ -280,7 +293,7 @@ public final class PinyinEngine {
             SentenceComposer(
                 lexicon: $0, gram: gram, gramWeight: gramWeight,
                 lambda: lambda, singleCharDamp: singleCharDamp,
-                contextGramWeight: contextGramWeight
+                contextGramWeight: contextGramWeight, fuzzyEdgePenalty: fuzzyEdgePenalty
             )
         }
         composer?.userScore = userScoreProvider

@@ -17,6 +17,10 @@ public let aimeDaemonMachServiceName = "com.zhanba.aime.daemon"
     /// 本地拼音 LLM（形态 A 约束解码）。request 为 PinyinConvertRequest JSON。
     /// reply(整句, 错误描述)——两者都为 nil 表示被更新的请求挤掉（latest-wins）。
     func convertPinyin(requestJSON: Data, reply: @escaping (String?, String?) -> Void)
+    /// 同上但返回前 K 条候选（K 见 PinyinConvertRequest.limit）。reply(响应 JSON, 错误描述)。
+    /// 旧版 daemon 没有这个方法：调用会走 remoteObjectProxy 的 errorHandler，
+    /// 客户端据此降级到 convertPinyin（见 DaemonClient.convertPinyinTopK）。
+    func convertPinyinTopK(requestJSON: Data, reply: @escaping (Data?, String?) -> Void)
 }
 
 /// 本地拼音 LLM 请求（IME → daemon）。
@@ -25,11 +29,24 @@ public struct PinyinConvertRequest: Codable, Sendable {
     public var fuzzyRuleIDs: [String]
     /// 光标前文（可选）：注入本地解码做上下文条件。Optional 保证与旧版 daemon/客户端互通。
     public var context: String?
+    /// 候选条数上限（仅 convertPinyinTopK 用）。缺省 1 = 与 convertPinyin 同行为。
+    public var limit: Int?
 
-    public init(raw: String, fuzzyRuleIDs: [String], context: String? = nil) {
+    public init(raw: String, fuzzyRuleIDs: [String], context: String? = nil, limit: Int? = nil) {
         self.raw = raw
         self.fuzzyRuleIDs = fuzzyRuleIDs
         self.context = context
+        self.limit = limit
+    }
+}
+
+/// 本地拼音 LLM 的多候选响应（daemon → IME）。sentences 按整句 log 概率降序，
+/// 首条即 convertPinyin 的结果；空数组表示无合法路径。
+public struct PinyinConvertResponse: Codable, Sendable {
+    public var sentences: [String]
+
+    public init(sentences: [String]) {
+        self.sentences = sentences
     }
 }
 

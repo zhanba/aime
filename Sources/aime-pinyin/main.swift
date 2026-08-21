@@ -15,6 +15,7 @@ var buildDir: String?
 var noLLM = false
 var lambdaOverride: Double?
 var dampOverride: Double?
+var fuzzyEdgeOverride: Double?
 var gramPath: String?
 var gramWeightOverride: Double?
 var contextGramWeightOverride: Double?
@@ -33,6 +34,7 @@ while !args.isEmpty {
     case "--no-llm": noLLM = true
     case "--lambda": lambdaOverride = Double(args.removeFirst())
     case "--char-damp": dampOverride = Double(args.removeFirst())
+    case "--fuzzy-edge-penalty": fuzzyEdgeOverride = Double(args.removeFirst())
     case "--gram": gramPath = args.removeFirst()
     case "--predict": predictMode = true
     case "--gram-weight": gramWeightOverride = Double(args.removeFirst())
@@ -58,6 +60,7 @@ if let buildDir {
 let engine = gramPath.map { PinyinEngine(gramURL: URL(fileURLWithPath: $0)) } ?? PinyinEngine()
 if let lambdaOverride { engine.lambda = lambdaOverride }
 if let dampOverride { engine.singleCharDamp = dampOverride }
+if let fuzzyEdgeOverride { engine.fuzzyEdgePenalty = fuzzyEdgeOverride }
 if let gramWeightOverride { engine.gramWeight = gramWeightOverride }
 if let contextGramWeightOverride { engine.contextGramWeight = contextGramWeightOverride }
 if let beamOverride { engine.beamWidth = beamOverride }

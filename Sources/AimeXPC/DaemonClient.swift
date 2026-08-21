@@ -123,6 +123,36 @@ public final class DaemonClient: NSObject, AimeDaemonClientXPC {
         return reply?.sentence
     }
 
+    /// 本地拼音 LLM 的前 limit 条候选（降序，首条即 convertPinyin 的结果）。
+    /// 空数组 = 不可用/被挤掉/无合法路径，调用方降级即可。
+    /// 旧版 daemon 无 convertPinyinTopK：proxy 的 errorHandler 会让 withProxy 返回 nil，
+    /// 此时退回单候选的 convertPinyin，功能降级但不失效。
+    public func convertPinyinTopK(
+        raw: String, fuzzyRuleIDs: [String], context: String? = nil, limit: Int
+    ) async -> [String] {
+        let request = PinyinConvertRequest(
+            raw: raw, fuzzyRuleIDs: fuzzyRuleIDs, context: context, limit: limit)
+        guard let data = try? JSONEncoder().encode(request) else { return [] }
+        struct Reply { let data: Data?; let error: String? }
+        let reply: Reply? = await withProxy(timeout: 30) { daemon, done in
+            daemon.convertPinyinTopK(requestJSON: data) { payload, error in
+                done(Reply(data: payload, error: error))
+            }
+        }
+        guard let reply else {
+            // 连接错误：可能是旧 daemon 不识别该方法，退回单候选
+            return await convertPinyin(
+                raw: raw, fuzzyRuleIDs: fuzzyRuleIDs, context: context).map { [$0] } ?? []
+        }
+        if let error = reply.error {
+            NSLog("aime convertPinyinTopK 失败: \(error)")
+        }
+        guard let payload = reply.data,
+              let response = try? JSONDecoder().decode(PinyinConvertResponse.self, from: payload)
+        else { return [] }
+        return response.sentences
+    }
+
     // MARK: AimeDaemonClientXPC（daemon → 客户端回调）
 
     public func transcriptUpdate(_ text: String) {

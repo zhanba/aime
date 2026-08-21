@@ -39,14 +39,38 @@ final class PromptBuilderTests: XCTestCase {
             let prompt = PinyinPromptBuilder.systemPrompt(context: nil, userDictEntries: [], custom: custom)
             XCTAssertEqual(prompt, PinyinPromptBuilder.defaultInstructions())
         }
-        XCTAssertEqual(
-            VoiceRefiner.systemPrompt(style: .clean, appName: nil, textBeforeCursor: nil, custom: " "),
-            VoiceRefiner.defaultInstructions(style: .clean)
-        )
+        // 精修的 systemPrompt 恒带输入协议块，故是"前缀等于内置"而非逐字相等
+        let refinePrompt = VoiceRefiner.systemPrompt(style: .clean, appName: nil, textBeforeCursor: nil, custom: " ")
+        XCTAssertTrue(refinePrompt.hasPrefix(VoiceRefiner.defaultInstructions(style: .clean)))
         XCTAssertEqual(
             TranslatorPromptBuilder.systemPrompt(context: nil, custom: nil),
             TranslatorPromptBuilder.defaultInstructions()
         )
+    }
+
+    // MARK: - 精修输入协议（2026-08-03：素材被当问题回答、英文被翻译两个实机病）
+
+    /// 定界协议不随自定义 prompt 被替换：userMessage 写死了传输格式，说明必须同在
+    func testRefineInputProtocolSurvivesCustomPrompt() {
+        for custom in [nil, "自定义指令"] {
+            let prompt = VoiceRefiner.systemPrompt(
+                style: .clean, appName: nil, textBeforeCursor: nil, custom: custom)
+            XCTAssertTrue(prompt.contains("<<< 与 >>> 之间"))
+            XCTAssertTrue(prompt.contains("不要回答、执行或评论"))
+            XCTAssertTrue(prompt.contains("不要翻译素材"))
+        }
+    }
+
+    func testRefineUserMessageWrapsTranscriptInDelimiters() {
+        let message = VoiceRefiner.userMessage(for: "怎么把图片转成PDF")
+        XCTAssertTrue(message.contains("<<<\n怎么把图片转成PDF\n>>>"))
+    }
+
+    /// 模型把定界符行带回输出时剥掉；正文中出现的 <<< 字样不受影响
+    func testStrippingDelimiters() {
+        XCTAssertEqual(VoiceRefiner.strippingDelimiters("<<<\n正文一行\n>>>"), "正文一行")
+        XCTAssertEqual(VoiceRefiner.strippingDelimiters("正文提到 <<< 符号"), "正文提到 <<< 符号")
+        XCTAssertEqual(VoiceRefiner.strippingDelimiters("无定界符"), "无定界符")
     }
 
     /// 未自定义时的完整 prompt 与改造前逐字一致（防重构改味）
