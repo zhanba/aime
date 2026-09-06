@@ -209,29 +209,29 @@ public final class PinyinLocalDecoder {
     static func hypotheses(_ syllables: [Syllable]) -> [[String]] {
         syllables.map { syllable in
             syllable.source == .partial
-                ? Array(syllable.completions.prefix(3))
+                ? syllable.completions
                 : [syllable.text] + Array(syllable.fuzzyAlternates.prefix(3))
         }
     }
 
-    static func lattices(for raw: String, fuzzyRuleIDs: Set<String>) -> [[[String]]] {
+    static func lattices(for raw: String, fuzzyRuleIDs: Set<String>) -> [[Syllable]] {
         let segments = PinyinSegmenter.segment(raw, enabledFuzzyRuleIDs: fuzzyRuleIDs)
         guard segments.count == 1, case .pinyin(let syllables) = segments[0].kind else { return [] }
-        var result = [hypotheses(syllables)]
+        var result = [syllables]
         for variant in PinyinSegmenter.boundaryVariants(of: syllables, enabledFuzzyRuleIDs: fuzzyRuleIDs).prefix(2) {
-            result.append(hypotheses(variant))
+            result.append(variant)
         }
         return result
     }
 
     /// 逐位置 {字: (log词频, 惩罚)}。hyps[0] 是正解读音（惩罚 0），其余备选 −fuzzyPenalty
     /// （对齐本地层"可信度乘进得分"——不罚的话"把门关上"会解成"蒙古鞍山"）。
-    func buildCharMaps(_ lattice: [[String]]) -> [[Character: (prior: Double, penalty: Double)]]? {
+    func buildCharMaps(_ lattice: [Syllable]) -> [[Character: (prior: Double, penalty: Double)]]? {
         var maps: [[Character: (prior: Double, penalty: Double)]] = []
-        for hyps in lattice {
+        for (inputSyllable, hyps) in zip(lattice, Self.hypotheses(lattice)) {
             var merged: [Character: (prior: Double, penalty: Double)] = [:]
             for (rank, syllable) in hyps.enumerated() {
-                let basePenalty = rank == 0 ? 0.0 : -fuzzyPenalty
+                let basePenalty = rank == 0 || inputSyllable.source == .partial ? 0.0 : -fuzzyPenalty
                 let rare = rareReadings[syllable] ?? []
                 for (char, logWeight) in syllableChars[syllable] ?? [:] {
                     let penalty = basePenalty - (rare.contains(char) ? rareReadingPenalty : 0)

@@ -81,6 +81,12 @@ public enum SharedConfig {
         defaults.object(forKey: "chinesePunctuation") as? Bool ?? true
     }
 
+    /// 拼音 AI 整句转换总开关（默认开）。关闭后本地与云端 LLM 均不参与拼音候选，
+    /// 词库与语法模型驱动的本地候选照常可用。
+    public static var pinyinAIEnabled: Bool {
+        defaults.object(forKey: "pinyinAIEnabled") as? Bool ?? true
+    }
+
     /// 词组联想（默认关，无 UI）。LMDG 搭配值跨条目不可比、无词边界，联想质量未达上线标准；
     /// 基建保留，等词级 bigram 数据源（自建统计或用户历史）就绪后再默认开。
     /// 开发自用：defaults write <suite> predictionEnabled -bool true
@@ -97,6 +103,12 @@ public enum SharedConfig {
     public static func mirrorLocalLLMEnabled(_ enabled: Bool) {
         if localLLMEnabled != enabled {
             defaults.set(enabled, forKey: "localLLMEnabled")
+        }
+    }
+
+    public static func mirrorPinyinAIEnabled(_ enabled: Bool) {
+        if pinyinAIEnabled != enabled {
+            defaults.set(enabled, forKey: "pinyinAIEnabled")
         }
     }
 

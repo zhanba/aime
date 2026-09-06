@@ -18,6 +18,7 @@
 - **回改键**（Shift+Space）：刚上屏的内容一键拉回组合区，换候选、继续改
 - **组合区翻译**（Tab）：中文写到一半按 Tab 直接出英文译文候选，Esc 无损退回
 - **越用越懂你**：拼音和语音上屏共同训练个人词库，新词自动进入语音热词与 LLM 上下文
+  及本地拼音候选；支持单字偏好和逐词确认学习
 - **隐私可感知**：默认纯本地、零网络请求；联网功能只发文本、永不发音频
 
 ## 安装
@@ -67,6 +68,9 @@ swift test          # 单测
 架构、评测与调试见 [docs/development.md](docs/development.md)，算法原理见
 [docs/algorithm.md](docs/algorithm.md)，发布流程见 [docs/release.md](docs/release.md)，
 规划见 [ROADMAP.md](ROADMAP.md)。
+
+拼音按键与编辑说明见 [拼音输入](docs/pinyin-input.md)：左 Option+数字混输数字，
+左 Option+左右键编辑组合串，候选支持完整翻页与鼠标选择。
 
 ## 致谢
 

@@ -60,8 +60,8 @@ public enum SpellingTransforms {
         return set
     }()
 
-    /// 给定前缀的可补全音节（partial 的提示候选，上限 6 个）
-    static func completions(of prefix: String, limit: Int = 6) -> [String] {
+    /// 保留全部补全读音，让词库/语言模型评分，不能按字母顺序截掉 hao 等常用读音。
+    static func completions(of prefix: String, limit: Int = .max) -> [String] {
         PinyinTable.syllables
             .filter { $0.hasPrefix(prefix) && $0 != prefix }
             .sorted { $0.count == $1.count ? $0 < $1 : $0.count < $1.count }

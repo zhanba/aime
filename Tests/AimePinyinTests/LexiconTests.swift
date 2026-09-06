@@ -117,6 +117,8 @@ final class LexiconTests: XCTestCase {
         XCTAssertEqual(PinyinEngine.consumedKeyLength(raw: "jintianxiawukaihui", typedLength: first.typedLength), 7)
         // 分隔符计入消耗（jin'tian → 8 键）
         XCTAssertEqual(PinyinEngine.consumedKeyLength(raw: "jin'tianxiawu", typedLength: 7), 8)
+        XCTAssertEqual(PinyinEngine.consumedKeyLength(raw: "jin'tian'xiawu", typedLength: 7), 9)
+        XCTAssertEqual(PinyinEngine.consumedKeyLength(raw: "jin'tian'", typedLength: 7), 9)
     }
 
     func testSyllableSplitAmbiguityReachable() throws {
@@ -187,5 +189,38 @@ final class LexiconTests: XCTestCase {
         XCTAssertNil(result.localSentence)
         XCTAssertTrue(result.wordCandidates.isEmpty)
         XCTAssertFalse(result.segments.isEmpty)
+    }
+
+    func testExplicitBoundariesAndPartialWordCompletion() {
+        let engine = PinyinEngine(lexiconURL: lexiconURL, gramURL: URL(fileURLWithPath: "/nonexistent"))
+        XCTAssertEqual(engine.analyze("fan'gan", fuzzyRuleIDs: []).localSentence, "反感")
+        XCTAssertEqual(engine.analyze("nih", fuzzyRuleIDs: []).localSentence, "你好")
+        XCTAssertEqual(engine.analyze("jint", fuzzyRuleIDs: []).localSentence, "今天")
+        let mixed = engine.analyze("APInihao", fuzzyRuleIDs: [])
+        XCTAssertEqual(mixed.wordCandidates.first?.word, "你好")
+        XCTAssertEqual(mixed.wordCandidates.first?.literalPrefix, "API")
+    }
+
+    func testPersonalWordAbsentFromStaticLexiconIsSearchableAndPersists() throws {
+        let url = lexiconURL.deletingLastPathComponent().appendingPathComponent("personal.json")
+        let dictionary = UserDictionary(fileURL: url)
+        dictionary.record("你好中国", source: "manual", pinyinKey: "ni hao zhong guo")
+        dictionary.record("你", source: "pinyin", weight: 2)
+        let restored = UserDictionary(fileURL: url)
+        XCTAssertGreaterThan(restored.score(of: "你"), 0)
+        let engine = PinyinEngine(lexiconURL: lexiconURL, gramURL: URL(fileURLWithPath: "/nonexistent"))
+        engine.userDictionary = restored
+        XCTAssertEqual(engine.analyze("nihaozhongguo", fuzzyRuleIDs: []).localSentence, "你好中国")
+        XCTAssertTrue(engine.analyze("nhzg", fuzzyRuleIDs: []).wordCandidates.contains { $0.word == "你好中国" })
+        restored.remove("你好中国")
+        XCTAssertFalse(engine.analyze("nihaozhongguo", fuzzyRuleIDs: []).wordCandidates.contains { $0.word == "你好中国" })
+    }
+
+    func testManualDictionaryUsesWordReadingsAndPreservesUmlaut() {
+        let dictionary = UserDictionary(fileURL: lexiconURL.deletingLastPathComponent().appendingPathComponent("readings.json"))
+        dictionary.record("银行", source: "manual")
+        dictionary.record("女儿", source: "manual")
+        XCTAssertTrue(dictionary.pinyinMatches("yin hang").contains { $0.word == "银行" })
+        XCTAssertTrue(dictionary.pinyinMatches("nv er").contains { $0.word == "女儿" })
     }
 }

@@ -14,6 +14,8 @@ public struct WordCandidate: Equatable, Sendable {
     public var isAbbreviation = false
     /// 路径上用过模糊音变体（zhong→zong）：展示排序降权用
     public var usedFuzzy = false
+    /// 第一个拼音段之前的字面文本。逐词确认时必须原样保留并计入消耗。
+    public var literalPrefix = ""
 }
 
 /// 本地造句：在音节假设序列上跑 beam Viterbi（词频 unigram + 语法搭配转移 + 每词惩罚 λ）。
@@ -45,6 +47,7 @@ public struct SentenceComposer {
     /// 个性化：用户词库衰减评分（词 → 原始分），加成 2·log(1+分) 乘进词边。
     /// nil = 关（评测/单测确定性）；IME 进程注入 UserDictionary 评分。
     public var userScore: ((String) -> Double)?
+    public var userDictionary: UserDictionary?
 
     public init(
         lexicon: Lexicon, gram: GramModel? = nil, gramWeight: Double = 0.3,
@@ -65,7 +68,7 @@ public struct SentenceComposer {
         var list: [(String, Double, Bool)] = []
         if syllable.source == .partial {
             // 未打完的音节：用补全候选参与组词（可信度低）
-            for completion in syllable.completions.prefix(3) {
+            for completion in syllable.completions {
                 list.append((completion, 0.5, false))
             }
             return list
@@ -91,11 +94,14 @@ public struct SentenceComposer {
             for (key, credibilityLog, usedFuzzy) in frontier {
                 for (text, credibility, isFuzzy) in Self.hypotheses(for: syllable) {
                     let newKey = key.isEmpty ? text : key + " " + text
-                    guard lexicon.hasPrefix(key: newKey) else { continue }
+                    guard lexicon.hasPrefix(key: newKey) || userDictionary?.hasPinyinPrefix(newKey) == true else { continue }
                     let newLog = credibilityLog + log(credibility)
                     let newFuzzy = usedFuzzy || isFuzzy
                     next.append((newKey, newLog, newFuzzy))
-                    for entry in lexicon.exactMatches(key: newKey) {
+                    let entries = lexicon.exactMatches(key: newKey)
+                    let known = Set(entries.map(\.word))
+                    let personal = (userDictionary?.pinyinMatches(newKey) ?? []).filter { !known.contains($0.word) }
+                    for entry in entries + personal {
                         // 用户词库加成：整句 Viterbi 词边与词候选共用（学习闭环进本地层）
                         let boost = userScore.map { 2 * log(1 + $0(entry.word)) } ?? 0
                         results.append(WordCandidate(
@@ -227,7 +233,7 @@ public struct SentenceComposer {
     }
 }
 
-/// 引擎门面：切分 + 词库 + 本地造句，一次同步调用（微秒级）。
+/// 引擎门面：切分 + 词库 + 本地造句，一次同步调用。
 /// IME / Playground / CLI 共用。lexicon 未安装时 localSentence/wordCandidates 为空，
 /// 流程退化为 M3 的纯 LLM 模式。
 public final class PinyinEngine {
@@ -273,7 +279,15 @@ public final class PinyinEngine {
     /// userScoreProvider 的 UserDictionary 便捷形式（IME/App 用）
     public var personalized: Bool = false {
         didSet {
-            userScoreProvider = personalized ? { UserDictionary.shared.score(of: $0) } : nil
+            userDictionary = personalized ? .shared : nil
+        }
+    }
+
+    /// 可注入独立词库，供 IME 会话与回归测试使用。
+    public var userDictionary: UserDictionary? {
+        didSet {
+            composer?.userDictionary = userDictionary
+            userScoreProvider = userDictionary.map { dictionary in { dictionary.score(of: $0) } }
         }
     }
 
@@ -297,6 +311,7 @@ public final class PinyinEngine {
             )
         }
         composer?.userScore = userScoreProvider
+        composer?.userDictionary = userDictionary
     }
 
     /// 词库/语法模型文件被（另一进程）更新或删除后热重载。IME 在 activateServer 时调用，stat 开销可忽略。
@@ -381,7 +396,10 @@ public final class PinyinEngine {
         var abbrCandidates: [WordCandidate] = []
         if raw.count >= 2, raw.count <= 8, raw.allSatisfy({ $0.isLowercase && $0.isLetter }),
            let lexicon {
-            abbrCandidates = lexicon.abbrMatches(key: raw, limit: 8).map { entry in
+            var entries = lexicon.abbrMatches(key: raw, limit: .max)
+            let known = Set(entries.map(\.word))
+            entries += (userDictionary?.abbreviationMatches(raw) ?? []).filter { !known.contains($0.word) }
+            abbrCandidates = entries.map { entry in
                 // 词频 + 用户习惯：选过的简拼词排前（nh→你好 靠一次选择学会，
                 // 白霜里"你会"频次反而更高——完整表达的偏好只能来自用户）
                 let userBoost = userScoreProvider.map { 2 * log(1 + $0(entry.word)) } ?? 0
@@ -440,7 +458,6 @@ public final class PinyinEngine {
                 guard !seen.contains(dedupeKey) else { continue }
                 seen.insert(dedupeKey)
                 candidates.append(candidate)
-                if candidates.count >= 24 { break }
             }
             if parseIsExact {
                 for candidate in abbrCandidates where !seen.contains(candidate.word) {
@@ -451,6 +468,11 @@ public final class PinyinEngine {
         } else {
             candidates = abbrCandidates
         }
+        let literalPrefix = segments.prefix { segment in
+            if case .literal = segment.kind { return true }
+            return false
+        }.map(\.raw).joined()
+        for index in candidates.indices { candidates[index].literalPrefix = literalPrefix }
         return Result(
             segments: segments,
             localSentence: sentence.isEmpty ? nil : sentence,
@@ -521,10 +543,12 @@ public final class PinyinEngine {
     /// typedLength 是候选自带的按键数（WordCandidate.typedLength）——
     /// 不能按主切分音节数换算：候选可能来自音节数不同的边界变体。
     public static func consumedKeyLength(raw: String, typedLength: Int) -> Int {
+        guard typedLength > 0 else { return 0 }
         var remaining = typedLength
         var rawCount = 0
         for char in raw {
-            guard remaining > 0 else { break }
+            // 已确认音节后面的分隔符也属于该边界，不能留下孤立撇号等待上屏。
+            guard remaining > 0 || char == "'" || char == " " else { break }
             rawCount += 1
             if char == "'" || char == " " { continue }
             remaining -= 1

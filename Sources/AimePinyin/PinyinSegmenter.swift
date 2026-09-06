@@ -26,6 +26,8 @@ public struct Syllable: Equatable, Sendable {
     public var source: TransformSource
     /// partial 时的可补全音节
     public var completions: [String]
+    /// 用户显式输入的音节边界；后续歧义切分不得跨越它。
+    public var boundaryBefore: Bool
 
     /// 是否经过修复类变换
     public var repaired: Bool {
@@ -36,12 +38,13 @@ public struct Syllable: Equatable, Sendable {
     }
 
     public init(text: String, typed: String, fuzzyAlternates: [String] = [],
-                source: TransformSource = .exact, completions: [String] = []) {
+                source: TransformSource = .exact, completions: [String] = [], boundaryBefore: Bool = false) {
         self.text = text
         self.typed = typed
         self.fuzzyAlternates = fuzzyAlternates
         self.source = source
         self.completions = completions
+        self.boundaryBefore = boundaryBefore
     }
 }
 
@@ -73,7 +76,7 @@ enum QwertyAdjacency {
             }
         }
         results.remove(String(typed))
-        return Array(results)
+        return results.sorted()
     }
 
     /// 相邻字符换位候选
@@ -85,7 +88,7 @@ enum QwertyAdjacency {
             results.insert(String(variant))
         }
         results.remove(String(typed))
-        return Array(results)
+        return results.sorted()
     }
 }
 
@@ -159,6 +162,8 @@ public enum PinyinSegmenter {
             for length in 1 ... maxLength {
                 let typed = String(chars[position ..< position + length])
                 let typedChars = Array(typed)
+                // 修复不能吞掉用户明确输入的数字、英文大写或分隔符。
+                guard typedChars.allSatisfy({ $0.isLowercaseLatin }) else { break }
                 if PinyinTable.isValid(typed) {
                     let shortPenalty = length == 1 ? 0.35 : 0.0
                     relax(position + length, cost: TransformSource.exact.stepCost + shortPenalty, from: position,
@@ -168,7 +173,11 @@ public enum PinyinSegmenter {
                 // 修复类解释只对无法 exact 切分的跨度生效：正确拼音不当手误
                 // （yianzhuang 的 yian = yi|an，不修成 tian；与 deletionMap 的单音节
                 // exact 优先同一原则，推广到音节序列。partial 不受此限）
-                if !isExactSyllableSequence(typedChars) {
+                let unfinishedTail = position + length == count && length > 1 && (1 ..< length).contains { split in
+                    isExactSyllableSequence(Array(typedChars[..<split]))
+                        && SpellingTransforms.prefixSet.contains(String(typedChars[split...]))
+                }
+                if !isExactSyllableSequence(typedChars), !unfinishedTail {
                     // 临近键替换（含相邻换位，区分代价）
                     if length >= 2, length <= PinyinTable.maxSyllableLength {
                         for candidate in QwertyAdjacency.substitutionRepairs(of: typedChars) where PinyinTable.isValid(candidate) {
@@ -222,6 +231,7 @@ public enum PinyinSegmenter {
         var segments: [PinyinSegment] = []
         var syllableRun: [Syllable] = []
         var literalRun = ""
+        var explicitBoundary = false
 
         func flushSyllables() {
             if !syllableRun.isEmpty {
@@ -260,13 +270,16 @@ public enum PinyinSegmenter {
                     typed: typed,
                     fuzzyAlternates: alternates,
                     source: source,
-                    completions: completions
+                    completions: completions,
+                    boundaryBefore: explicitBoundary
                 ))
+                explicitBoundary = false
             case .literal(let text):
                 flushSyllables()
                 literalRun += text
+                explicitBoundary = false
             case .separator:
-                continue
+                explicitBoundary = true
             }
         }
         flushSyllables()
@@ -312,7 +325,7 @@ public extension PinyinSegmenter {
             guard variants.count < 3 else { break }
             let a = syllables[index]
             let b = syllables[index + 1]
-            guard a.source == .exact, b.source == .exact else { continue }
+            guard a.source == .exact, b.source == .exact, !b.boundaryBefore else { continue }
             let aText = a.text
             let bText = b.text
             var replacement: (String, String)?
@@ -335,6 +348,7 @@ public extension PinyinSegmenter {
             if let (newA, newB) = replacement {
                 var variant = syllables
                 variant[index] = makeSyllable(newA)
+                variant[index].boundaryBefore = a.boundaryBefore
                 variant[index + 1] = makeSyllable(newB)
                 variants.append(variant)
             }
@@ -352,7 +366,9 @@ public extension PinyinSegmenter {
                 let tail = String(text[splitAt...])
                 guard PinyinTable.isValid(head), PinyinTable.isValid(tail) else { continue }
                 var variant = syllables
-                variant.replaceSubrange(index ... index, with: [makeSyllable(head), makeSyllable(tail)])
+                var first = makeSyllable(head)
+                first.boundaryBefore = syllable.boundaryBefore
+                variant.replaceSubrange(index ... index, with: [first, makeSyllable(tail)])
                 variants.append(variant)
                 break
             }

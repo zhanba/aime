@@ -130,7 +130,7 @@ if let suitePath {
         func hypotheses(_ syllables: [Syllable]) -> [[String]] {
             syllables.map { syllable in
                 syllable.source == .partial
-                    ? Array(syllable.completions.prefix(3))
+                    ? syllable.completions
                     : [syllable.text] + Array(syllable.fuzzyAlternates.prefix(3))
             }
         }

@@ -162,6 +162,32 @@ final class SegmenterTests: XCTestCase {
         XCTAssertTrue(syllables[2].completions.allSatisfy { $0.hasPrefix("sh") })
     }
 
+    func testIncrementalExactPrefixSurvivesUnfinishedTail() {
+        for (input, expected) in [("nih", ["ni", "h"]), ("jint", ["jin", "t"]), ("nihaoz", ["ni", "hao", "z"])] {
+            let segments = PinyinSegmenter.segment(input, enabledFuzzyRuleIDs: [])
+            XCTAssertEqual(syllableTexts(segments), expected, input)
+            guard case .pinyin(let values) = segments.first?.kind else { return XCTFail(input) }
+            XCTAssertEqual(values.last?.source, .partial, input)
+            XCTAssertTrue(values.dropLast().allSatisfy { $0.source == .exact }, input)
+        }
+        XCTAssertTrue(SpellingTransforms.completions(of: "h").contains("hao"))
+        let syllable = Syllable(text: "h", typed: "h", source: .partial,
+                                completions: SpellingTransforms.completions(of: "h"))
+        XCTAssertTrue(SentenceComposer.hypotheses(for: syllable).contains { $0.text == "hao" })
+    }
+
+    func testExplicitBoundaryCannotBeMovedOrSwallowedByRepairs() {
+        let segments = PinyinSegmenter.segment("fan'gan", enabledFuzzyRuleIDs: [])
+        guard case .pinyin(let values) = segments.first?.kind else { return XCTFail() }
+        XCTAssertEqual(values.map(\.text), ["fan", "gan"])
+        XCTAssertTrue(values[1].boundaryBefore)
+        XCTAssertFalse(PinyinSegmenter.boundaryVariants(of: values).contains { $0.map(\.text) == ["fang", "an"] })
+        XCTAssertEqual(PinyinVerifier.verify(candidate: "反感", segments: segments), .pass)
+        XCTAssertEqual(PinyinVerifier.verify(candidate: "方案", segments: segments), .reject)
+        let digits = PinyinSegmenter.segment("ni3hao")
+        XCTAssertTrue(digits.contains { if case .literal("3") = $0.kind { return true }; return false })
+    }
+
     func testPartialOnlyAtEnd() {
         // 中间的破碎串不按 partial 处理（xq 无解 → 修复或 literal，但不能吞掉后文）
         let segments = PinyinSegmenter.segment("nihao")

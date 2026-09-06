@@ -10,6 +10,7 @@ public final class UserDictionary {
         public var lastUsed: Date
         /// 来源："pinyin" / "voice" / "manual"
         public var source: String
+        public var pinyinKey: String?
     }
 
     public static let shared = UserDictionary()
@@ -17,6 +18,9 @@ public final class UserDictionary {
     private let fileURL: URL
     private var entries: [String: Entry] = [:]
     private let lock = NSLock()
+    private var pinyinIndex: [String: [Lexicon.Entry]] = [:]
+    private var pinyinPrefixes = Set<String>()
+    private var abbreviationIndex: [String: [Lexicon.Entry]] = [:]
 
     public init(fileURL: URL? = nil) {
         self.fileURL = fileURL ?? FileManager.default
@@ -33,6 +37,76 @@ public final class UserDictionary {
         for entry in list {
             entries[entry.text] = entry
         }
+        rebuildIndex()
+    }
+
+    private func rebuildIndex() {
+        pinyinIndex = [:]
+        pinyinPrefixes = []
+        abbreviationIndex = [:]
+        for entry in entries.values {
+            for key in Self.indexKeys(for: entry) {
+                let syllables = key.split(separator: " ")
+                guard syllables.count == entry.text.count, syllables.allSatisfy({ PinyinTable.isValid(String($0)) }) else { continue }
+                let lexical = Lexicon.Entry(key: key, word: entry.text, weight: 50000)
+                pinyinIndex[key, default: []].append(lexical)
+                for length in 1...syllables.count {
+                    pinyinPrefixes.insert(syllables.prefix(length).joined(separator: " "))
+                }
+                if syllables.count > 1 {
+                    let abbr = syllables.map { String($0.prefix(1)) }.joined()
+                    abbreviationIndex[abbr, default: []].append(lexical)
+                }
+            }
+        }
+    }
+
+    /// 自动注音保留已知多音读音；用户明确确认的按键只索引该读音。
+    private static func indexKeys(for entry: Entry) -> [String] {
+        guard !entry.text.isEmpty, entry.text.allSatisfy(\.isChineseCharacter) else { return [] }
+        if let key = entry.pinyinKey { return [key] }
+        guard let primary = derivedKey(for: entry.text) else { return [] }
+        var paths = [""]
+        for (char, base) in zip(entry.text, primary.split(separator: " ").map(String.init)) {
+            let readings = [base] + PinyinVerifier.readings(of: char).dropFirst().filter { $0 != base }
+            paths = Array(paths.flatMap { path in
+                readings.map { path.isEmpty ? $0 : path + " " + $0 }
+            }.prefix(64))
+        }
+        return paths
+    }
+
+    /// 去声调前先保留 ü→v；不能把 nv/lv 丢成 nu/lu。
+    private static func derivedKey(for text: String) -> String? {
+        guard !text.isEmpty, text.allSatisfy(\.isChineseCharacter) else { return nil }
+        let value = NSMutableString(string: text)
+        guard CFStringTransform(value, nil, kCFStringTransformMandarinLatin, false) else { return nil }
+        for vowel in ["ü", "ǖ", "ǘ", "ǚ", "ǜ"] {
+            value.replaceOccurrences(of: vowel, with: "v", range: NSRange(location: 0, length: value.length))
+        }
+        CFStringTransform(value, nil, kCFStringTransformStripDiacritics, false)
+        let syllables = (value as String).lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
+        guard syllables.count == text.count, syllables.allSatisfy(PinyinTable.isValid) else { return nil }
+        return syllables.joined(separator: " ")
+    }
+
+    public func hasPinyinPrefix(_ key: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pinyinPrefixes.contains(key)
+    }
+
+    public func pinyinMatches(_ key: String) -> [Lexicon.Entry] {
+        lock.lock()
+        defer { lock.unlock() }
+        return (pinyinIndex[key] ?? []).sorted { $0.word < $1.word }
+    }
+
+    public func abbreviationMatches(_ key: String) -> [Lexicon.Entry] {
+        lock.lock()
+        defer { lock.unlock() }
+        var seen = Set<String>()
+        return (abbreviationIndex[key] ?? []).sorted { $0.word < $1.word }.filter { seen.insert($0.word).inserted }
     }
 
     private func persist() {
@@ -50,29 +124,62 @@ public final class UserDictionary {
         lock.lock()
         defer { lock.unlock() }
         entries = [:]
+        pinyinIndex = [:]
+        pinyinPrefixes = []
+        abbreviationIndex = [:]
         load()
     }
 
-    /// 记录一次确认的词（提交的转换结果里抽出的 2–6 字词或英文术语）。
-    public func record(_ text: String, source: String) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (2 ... 12).contains(trimmed.count) else { return }
+    public struct Selection {
+        public var text: String
+        public var pinyinKey: String?
+        public var weight: Int
+        public init(_ text: String, pinyinKey: String? = nil, weight: Int = 1) {
+            self.text = text
+            self.pinyinKey = pinyinKey
+            self.weight = weight
+        }
+    }
+
+    public func record(_ text: String, source: String, pinyinKey: String? = nil, weight: Int = 1) {
+        record([Selection(text, pinyinKey: pinyinKey, weight: weight)], source: source)
+    }
+
+    /// 同次上屏只落盘一次；重复选已有词仅更新频次，不重建拼音索引。
+    public func record(_ selections: [Selection], source: String) {
         lock.lock()
         defer { lock.unlock() }
-        if var existing = entries[trimmed] {
-            existing.count += 1
-            existing.lastUsed = Date()
-            entries[trimmed] = existing
-        } else {
-            entries[trimmed] = Entry(text: trimmed, count: 1, lastUsed: Date(), source: source)
+        var changed = false
+        var indexChanged = false
+        for selection in selections {
+            let trimmed = selection.text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+            guard (1 ... 12).contains(trimmed.count),
+                  trimmed.count > 1 || trimmed.first?.isChineseCharacter == true else { continue }
+            changed = true
+            if var existing = entries[trimmed] {
+                existing.count += max(1, selection.weight)
+                existing.lastUsed = Date()
+                if let key = selection.pinyinKey, existing.pinyinKey != key {
+                    existing.pinyinKey = key
+                    indexChanged = true
+                }
+                entries[trimmed] = existing
+            } else {
+                entries[trimmed] = Entry(
+                    text: trimmed, count: max(1, selection.weight), lastUsed: Date(), source: source,
+                    pinyinKey: selection.pinyinKey)
+                indexChanged = true
+            }
         }
-        persist()
+        if indexChanged { rebuildIndex() }
+        if changed { persist() }
     }
 
     public func remove(_ text: String) {
         lock.lock()
         defer { lock.unlock() }
         entries.removeValue(forKey: text)
+        rebuildIndex()
         persist()
     }
 

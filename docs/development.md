@@ -14,6 +14,9 @@ aime.app      (菜单栏主应用) ── SwiftUI 设置中心、语音浮层、
 
 核心库：
 
+- `AimeIME` — 可独立回放的输入状态机、候选窗口、宿主文本接口；`aime-ime`
+  只保留 IMK 生命周期与 `IMKTextInput` 适配。`AimeIMETests` 使用内存文本宿主验证
+  按键、marked text、逐词确认、回改和延迟 AI 结果，不访问网络或个人词库
 - `AimePinyin` — 切分 lattice、模糊音与键盘错误模型（漏敲/多敲/临近键/换位）、
   用户词库（时间衰减）、Viterbi 解码、LLM 转换与回验
 - `AimeASR` — ASR 后端协议与 Qwen3-ASR（MLX）/ Apple SpeechAnalyzer 实现，

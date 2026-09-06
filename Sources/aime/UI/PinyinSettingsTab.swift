@@ -10,6 +10,7 @@ struct PinyinSettingsTab: View {
     @ObservedObject private var localLLM = LocalLLMInstaller.shared
     @State private var imeInstalled = IMEInstaller.isInstalled
     @State private var chinesePunctuation = SharedConfig.chinesePunctuation
+    @State private var pinyinAIEnabled = SharedConfig.pinyinAIEnabled
     @State private var localLLMEnabled = SharedConfig.localLLMEnabled
     @State private var installMessage: String?
     @State private var installFailed = false
@@ -24,6 +25,11 @@ struct PinyinSettingsTab: View {
             }
 
             Section("输入") {
+                Toggle("AI 整句转换", isOn: $pinyinAIEnabled)
+                    .onChange(of: pinyinAIEnabled) { _, enabled in
+                        SharedConfig.mirrorPinyinAIEnabled(enabled)
+                    }
+                    .help("使用本地模型或已配置的 AI 服务优化整句候选")
                 Toggle("中文标点", isOn: $chinesePunctuation)
                     .onChange(of: chinesePunctuation) { _, enabled in
                         SharedConfig.mirrorChinesePunctuation(enabled)

@@ -77,10 +77,22 @@ let package = Package(
                 .swiftLanguageMode(.v5)
             ]
         ),
+        .target(
+            name: "AimeIME",
+            dependencies: ["AimePinyin", "AimeXPC", "AimeUI"],
+            path: "Sources/AimeIME",
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        .testTarget(
+            name: "AimeIMETests",
+            dependencies: ["AimeIME", "AimePinyin"],
+            path: "Tests/AimeIMETests",
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
         // IMKit 输入法（thin：按键状态机 + 组合区 + 候选窗，转换走 AimePinyin）
         .executableTarget(
             name: "aime-ime",
-            dependencies: ["AimePinyin", "AimeXPC", "AimeUI"],
+            dependencies: ["AimeIME"],
             path: "Sources/aime-ime",
             swiftSettings: [
                 .swiftLanguageMode(.v5)

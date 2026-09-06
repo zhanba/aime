@@ -70,6 +70,16 @@ final class M4Tests: XCTestCase {
         SharedConfig.mirrorPrivacyFromApp(blockedApps: [], pureLocalMode: false)
     }
 
+    func testPinyinAIEnabledRoundTrip() {
+        let original = SharedConfig.pinyinAIEnabled
+        defer { SharedConfig.mirrorPinyinAIEnabled(original) }
+
+        SharedConfig.mirrorPinyinAIEnabled(false)
+        XCTAssertFalse(SharedConfig.pinyinAIEnabled)
+        SharedConfig.mirrorPinyinAIEnabled(true)
+        XCTAssertTrue(SharedConfig.pinyinAIEnabled)
+    }
+
     func testVoiceDisambiguationGate() {
         // 消歧分流的门控逻辑：语音说"下周一要上线" vs 拼音 xiazhouyiyaoshangxian
         let segments = PinyinSegmenter.segment("xiazhouyiyaoshangxian")
