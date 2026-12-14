@@ -46,7 +46,29 @@ public final class Lexicon {
         let count = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self) }
         let entryCount = Int(UInt32(littleEndian: count))
         let offsetsEnd = 12 + (entryCount + 1) * 4
-        guard entryCount > 0, data.count > offsetsEnd else { return nil }
+        guard entryCount > 0,
+              let validatedEnd = BinaryRecords.validate(data, table: 12, count: entryCount, minimum: 3)
+        else { return nil }
+        if isLegacy, validatedEnd != data.count { return nil }
+        if !isLegacy {
+            guard data.count >= validatedEnd + 8 else { return nil }
+            let abbrCount = data.withUnsafeBytes {
+                Int(UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: validatedEnd, as: UInt32.self)))
+            }
+            guard let end = BinaryRecords.validate(data, table: validatedEnd + 4, count: abbrCount, minimum: 5),
+                  end == data.count else { return nil }
+            let base = validatedEnd + 4 + (abbrCount + 1) * 4
+            let validReferences = data.withUnsafeBytes { raw -> Bool in
+                for i in 0..<abbrCount {
+                    let end = Int(UInt32(littleEndian: raw.loadUnaligned(
+                        fromByteOffset: validatedEnd + 4 + (i + 1) * 4, as: UInt32.self)))
+                    let index = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: base + end - 4, as: UInt32.self))
+                    if index >= entryCount { return false }
+                }
+                return true
+            }
+            guard validReferences else { return nil }
+        }
         var offsets = [UInt32](repeating: 0, count: entryCount + 1)
         data.withUnsafeBytes { raw in
             for index in 0 ... entryCount {
@@ -138,6 +160,17 @@ public final class Lexicon {
             index += 1
         }
         return results
+    }
+
+    // Rare fallback for voice hotwords when the recorded pronunciation is absent or wrong.
+    // Records store the complete written word between tabs. Cache only words actually queried.
+    private let writtenWordCache = NSCache<NSString, NSNumber>()
+    func containsWrittenWord(_ word: String) -> Bool {
+        if let cached = writtenWordCache.object(forKey: word as NSString) { return cached.boolValue }
+        let records = recordsBase ..< recordsBase + Int(offsets[entryCount])
+        let found = data.range(of: Data("\t\(word)\t".utf8), in: records) != nil
+        writtenWordCache.setObject(NSNumber(value: found), forKey: word as NSString)
+        return found
     }
 
     // MARK: - 简拼
@@ -314,7 +347,7 @@ public final class Lexicon {
         try FileManager.default.createDirectory(
             at: output.deletingLastPathComponent(), withIntermediateDirectories: true
         )
-        try file.write(to: output, options: .atomic)
+        try BinaryResource.install(file, to: output) { Lexicon(url: $0) != nil }
         return (rows.count, dropped)
     }
 }

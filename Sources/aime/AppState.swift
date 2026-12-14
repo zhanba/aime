@@ -42,6 +42,20 @@ final class AppState: ObservableObject {
     @Published var micGranted = false
     @Published var accessibilityGranted = false
     @Published var modelReady = false
+    private lazy var preparation: ModelPreparationController = {
+        let controller = ModelPreparationController()
+        controller.onChange = { [weak self] state in
+            guard let self else { return }
+            self.modelReady = state == .ready
+            switch state {
+            case .preparing: self.modelDownloadStatus = "准备语音模型…"
+            case .failed(let error): self.modelDownloadStatus = "语音模型准备失败：" + error
+            case .idle, .ready: self.modelDownloadStatus = nil
+            }
+        }
+        controller.onProgress = { [weak self] in self?.modelDownloadStatus = $0 }
+        return controller
+    }()
     /// 模型下载/准备进度文案（nil 表示无进行中）
     @Published var modelDownloadStatus: String?
     /// 会话实际运行的位置："daemon" / "in-process"
@@ -51,10 +65,8 @@ final class AppState: ObservableObject {
 
     private let overlay = VoiceOverlayController()
     private let hotkey = HotkeyMonitor()
-    private var asrSession: ASRSession?
+    private var asrSession: ASRSessionOperation?
     private var contextSnapshot: ContextSnapshot?
-    /// 会话开始时的光标屏幕矩形，浮层转场的起点/归位点
-    private var caretRect: NSRect?
     private var sessionCounter = 0
     private var activeHotkeyChoice: HotkeyChoice?
     private var activeBackendID: ASRBackendID?
@@ -124,6 +136,7 @@ final class AppState: ObservableObject {
             bluetoothMicStrategyRaw: settings.bluetoothMicStrategy.rawValue,
             startChimeAlways: settings.startChimeAlways
         )
+        SharedConfig.mirrorHotkeyFromApp(settings.hotkey.rawValue)
         SharedConfig.mirrorRefineFromApp(refineStyleRaw: settings.refineStyle.rawValue)
         SharedConfig.mirrorPromptsFromApp(
             refine: settings.customPromptRefine,
@@ -155,57 +168,47 @@ final class AppState: ObservableObject {
         let settings = Settings.current()
         let backendChanged = settings.asrBackend != activeBackendID
         let modelChanged = settings.asrBackend == .qwen3ASR && settings.qwen3ModelID != activeQwenModelID
-        guard backendChanged || modelChanged, phase == .idle || phase == .preparingModel else { return }
+        guard backendChanged || modelChanged, asrSession == nil, phase == .idle || phase == .done else { return }
         Task { await prepareModel() }
     }
 
-    private func sessionConfig(contextHint: String? = nil) -> ASRSessionConfig {
+    private func sessionConfig(contextHint: String? = nil, hotwords: [String]? = nil) -> ASRSessionConfig {
         let settings = Settings.current()
         return ASRSessionConfig(
             backend: settings.asrBackend,
             localeID: Settings.recognitionLocaleID,
             qwen3ModelID: settings.qwen3ModelID,
             contextHint: contextHint,
+            hotwords: hotwords,
             bluetoothMicStrategy: settings.bluetoothMicStrategy
         )
     }
 
     /// 选择会话后端：daemon 可用走 XPC，否则自动回退进程内。
-    private func resolveBackend() async -> ASRBackend {
-        let settings = Settings.current()
+    private func resolveBackend(for backendID: ASRBackendID) async -> ASRBackend {
         if await daemon.isHealthy() {
             executionMode = "daemon"
             return daemon.proxyBackend
         }
         executionMode = "in-process"
-        return ASRBackendRegistry.shared.backend(for: settings.asrBackend)
+        return ASRBackendRegistry.shared.backend(for: backendID)
     }
 
     private func prepareModel() async {
         let settings = Settings.current()
         activeBackendID = settings.asrBackend
         activeQwenModelID = settings.qwen3ModelID
-        let backend = await resolveBackend()
-        backend.onProgress = { [weak self] status in
-            Task { @MainActor in self?.modelDownloadStatus = status }
-        }
-        do {
-            phase = .preparingModel
-            modelReady = false
-            try await backend.prepareModel(config: sessionConfig())
-            modelReady = true
-            phase = .idle
-        } catch {
-            modelReady = false
-            fail("语音模型准备失败：\(error.localizedDescription)")
-        }
+        let config = sessionConfig()
+        await preparation.begin(config: config) { [self] in
+            await resolveBackend(for: config.backend)
+        }.value
     }
 
     // MARK: - 会话流程
 
     private func hotkeyPressed() {
         guard !aimeIMESelected else { return }
-        guard phase == .idle || phase == .done else { return }
+        guard asrSession == nil, phase == .idle || phase == .done else { return }
         guard micGranted else {
             fail("未授予麦克风权限，请在系统设置中开启")
             return
@@ -214,67 +217,73 @@ final class AppState: ObservableObject {
     }
 
     private func hotkeyReleased() {
-        guard phase == .recording else { return }
+        guard asrSession?.isRecording == true else { return }
         finishSession()
     }
 
     private func startSession() {
         sessionCounter += 1
         let sessionID = sessionCounter
-        let settings = Settings.current()
-
-        // 先采上下文：此刻焦点还在目标应用
-        contextSnapshot = ContextCapture.capture(maxChars: Settings.contextMaxChars)
-        // 光标屏幕位置：浮层从这里飞入、成功后飞回（拿不到则退回普通入退场）
-        caretRect = ContextCapture.caretScreenRect()
         usedContext = false
-        refineSkipped = settings.apiKey.isEmpty
+        voice.refineFailure = nil
         liveTranscript = ""
-
-        // 识别偏置：光标前文本 + 用户词库热词（词库双向增强的语音侧入口）
-        var hintParts: [String] = []
-        if let before = contextSnapshot?.textBeforeCursor, !before.isEmpty {
-            hintParts.append(String(before.suffix(200)))
-        }
-        let hotwords = UserDictionary.shared.topEntries(12)
-        if !hotwords.isEmpty {
-            hintParts.append("常用词：" + hotwords.joined(separator: "、"))
-        }
-        let config = sessionConfig(contextHint: hintParts.isEmpty ? nil : hintParts.joined(separator: "\n"))
-
-        phase = .recording
+        audioLevel = 0
         voice.captureReady = false
-        overlay.show(model: voice, from: caretRect)
+        phase = .recording
+        overlay.show(model: voice)
 
+        let settings = Settings.current()
+        refineSkipped = settings.apiKey.isEmpty
+        contextSnapshot = nil
+        let config = sessionConfig(contextHint: nil, hotwords: nil)
+
+        let operation = ASRSessionOperation()
+        asrSession = operation
+        operation.onUpdate = { [weak self] text in
+            guard let self, self.sessionCounter == sessionID else { return }
+            self.liveTranscript = text
+        }
+        operation.onLevel = { [weak self] level in
+            guard let self, self.sessionCounter == sessionID else { return }
+            self.audioLevel = level
+        }
+        operation.onCaptureReady = { [weak self] inputIsBluetooth in
+            guard let self, self.sessionCounter == sessionID else { return }
+            self.voice.captureReady = true
+            VoiceChime.playStart(inputIsBluetooth: inputIsBluetooth, always: settings.startChimeAlways)
+        }
+        let startup = operation.start(config: config) { [self] in
+            await resolveBackend(for: config.backend).makeSession()
+        }
+        Task { @MainActor [weak self, weak operation] in
+            await Task.yield()
+            guard let self, self.sessionCounter == sessionID, self.phase == .recording else { return }
+            let snapshot = ContextCapture.capture(maxChars: Settings.contextMaxChars)
+            guard self.sessionCounter == sessionID else { return }
+            self.contextSnapshot = snapshot
+            // 识别偏置：光标前文本 + 自动热词（前文里的术语/名字 + 用户词库里挑出的专有词）
+            var hintParts: [String] = []
+            var contextTerms: [String] = []
+            if let before = snapshot.textBeforeCursor, !before.isEmpty {
+                hintParts.append(String(before.suffix(200)))
+                contextTerms = TermExtractor.terms(in: before, limit: 8)
+            }
+            let hotwords = TermExtractor.merge([contextTerms, UserDictionary.shared.hotwords(16)], limit: 20)
+            if !hotwords.isEmpty {
+                hintParts.append("术语：" + hotwords.joined(separator: "、"))
+            }
+            let hint = hintParts.isEmpty ? nil : hintParts.joined(separator: "\n")
+            let words = hotwords.isEmpty ? nil : hotwords
+            if hint != nil || words != nil {
+                operation?.updateContext(contextHint: hint, hotwords: words)
+            }
+        }
         Task {
-            let session = await resolveBackend().makeSession()
-            guard self.sessionCounter == sessionID else {
-                await session.cancel()
-                return
-            }
-            session.onUpdate = { [weak self] text in
-                // 伪流式整段重解码偶发被幻觉防护清空：忽略空帧保留上一帧，
-                // 避免浮层「有无文本」层级来回跳（标题字号/颜色反复切换）
-                guard !text.isEmpty else { return }
-                self?.liveTranscript = text
-            }
-            session.onLevel = { [weak self] level in
-                self?.audioLevel = level
-            }
-            session.onCaptureReady = { [weak self] inputIsBluetooth in
-                guard let self, self.sessionCounter == sessionID else { return }
-                self.voice.captureReady = true
-                VoiceChime.playStart(inputIsBluetooth: inputIsBluetooth, always: settings.startChimeAlways)
-            }
-            self.asrSession = session
-            do {
-                try await session.start(config: config)
-            } catch {
-                await session.cancel()
-                if self.sessionCounter == sessionID {
-                    self.asrSession = nil
-                    self.fail(error.localizedDescription)
-                }
+            do { try await startup.value }
+            catch {
+                guard self.sessionCounter == sessionID, self.phase == .recording else { return }
+                self.asrSession = nil
+                self.fail(error.localizedDescription)
             }
         }
     }
@@ -290,11 +299,20 @@ final class AppState: ObservableObject {
             return
         }
 
-        Task {
+        let finishing = session.finish()
+        Task { [weak self] in
+            guard let self else { return }
             do {
-                let raw = try await session.finish().text
+                let result = try await finishing.value
                 guard self.sessionCounter == sessionID else { return }
                 self.asrSession = nil
+                guard let result else {
+                    self.sessionCounter += 1
+                    self.phase = .idle
+                    self.overlay.hide()
+                    return
+                }
+                let raw = result.text
 
                 guard !raw.isEmpty else {
                     self.flash(.noSpeech)
@@ -304,7 +322,7 @@ final class AppState: ObservableObject {
                 let settings = Settings.current()
                 var output = raw
                 if !settings.apiKey.isEmpty, VoiceRefiner.canSkipRefine(raw) {
-                    // 超短文本直接上屏：省一次 LLM 往返，浮层按「未精修」提示
+                    // 超短文本直接上屏：省一次 LLM 往返
                     RefineLog.log("精修跳过 超短文本 原文\(raw.count)字")
                     self.refineSkipped = true
                 } else if !settings.apiKey.isEmpty {
@@ -336,30 +354,34 @@ final class AppState: ObservableObject {
                         )
                     } catch {
                         // 精修失败回退原始转写，不阻塞输入
-                        NSLog("语音精修失败，已回退原文: \(error)")
+                        guard self.sessionCounter == sessionID, self.phase == .refining else { return }
+                        if !(error is CancellationError) {
+                            NSLog("语音精修失败，已回退原文: \(error)")
+                        }
                         output = raw
                         self.refineSkipped = true
+                        self.voice.refineFailure = VoiceRefiner.failureReason(for: error)
                     }
                 }
 
                 guard self.sessionCounter == sessionID else { return }
-                if (2 ... 8).contains(output.count) {
-                    UserDictionary.shared.record(output, source: "voice")
-                }
                 TextInjector.inject(output)
-                if self.refineSkipped {
-                    // 未精修必须可见：短暂停留提示后收起
+                let committed = output
+                UserDictionary.shared.recordInBackground({
+                    TermExtractor.learnableNames(in: committed).map { .init($0, source: "term") }
+                }, source: "voice")
+                if self.voice.refineFailure != nil {
+                    // 仅精修真正失败时停留提示失败原因；纯本地或超短跳过直接安静收起
                     self.phase = .done
-                    try? await Task.sleep(nanoseconds: 1_800_000_000)
+                    try? await Task.sleep(nanoseconds: UInt64(self.voice.completionDisplaySeconds * 1_000_000_000))
                     if self.phase == .done, self.sessionCounter == sessionID {
                         self.phase = .idle
                         self.overlay.hide()
                     }
                 } else {
-                    // 成功反馈就是上屏文本本身，浮层安静收起（与 IME 路径一致），
-                    // 种子飞回光标处呼应「文字落回输入框」
+                    // 上屏文字已提供成功反馈。
                     self.phase = .idle
-                    self.overlay.hide(returnTo: self.caretRect)
+                    self.overlay.hide()
                 }
             } catch {
                 guard self.sessionCounter == sessionID else { return }
@@ -370,12 +392,12 @@ final class AppState: ObservableObject {
     }
 
     func cancelSession() {
-        guard phase == .recording || phase == .transcribing || phase == .refining else { return }
+        guard asrSession != nil || phase == .transcribing || phase == .refining else { return }
         sessionCounter += 1
         audioLevel = 0
         let session = asrSession
         asrSession = nil
-        Task { await session?.cancel() }
+        session?.cancel()
         phase = .idle
         overlay.hide()
     }

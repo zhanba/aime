@@ -1,0 +1,321 @@
+<div id="aime-voice-proposal" lang="zh-CN">
+  <div class="viz-controls">
+    <label class="form-label">语音入口
+      <select class="form-select" data-path>
+        <option value="ime">Aime 输入法</option>
+        <option value="global">全局快捷键</option>
+      </select>
+    </label>
+    <label class="form-label">场景
+      <select class="form-select" data-scene>
+        <option value="demo" selected>一分钟连续口述</option>
+        <optgroup label="录音前">
+          <option value="idle">待机</option>
+          <option value="model">首次准备模型</option>
+          <option value="warmup">麦克风启动中</option>
+        </optgroup>
+        <optgroup label="录音和处理">
+          <option value="ready">可以开口</option>
+          <option value="first">说出第一句话</option>
+          <option value="medium">说到半句后停顿</option>
+          <option value="long">持续口述</option>
+          <option value="wait">松键，等待首个结果</option>
+          <option value="finish">松键，已有预览</option>
+          <option value="refine">正在润色</option>
+          <option value="context">润色使用了光标前文</option>
+        </optgroup>
+        <optgroup label="结束">
+          <option value="success">润色完成</option>
+          <option value="local">本地直出或短句跳过润色</option>
+          <option value="pinyin" data-ime>拼音候选经语音确认</option>
+          <option value="silent">没有听到语音</option>
+          <option value="cancel">主动取消或快速松键未录到音</option>
+          <option value="again">开始下一段</option>
+          <option value="focus" data-ime>输入框切换或组合已提交</option>
+        </optgroup>
+        <optgroup label="异常">
+          <option value="refineError">润色失败，原文可用</option>
+          <option value="asrError">转写中断</option>
+          <option value="permission">缺少麦克风权限</option>
+          <option value="service">语音服务不可用</option>
+        </optgroup>
+      </select>
+    </label>
+  </div>
+  <div class="viz-dotted-background preview">
+    <div class="editor"><span class="editor-label">输入框</span><div class="editor-line"><span data-written></span><i class="caret" aria-hidden="true"></i></div></div>
+    <div class="anchor">
+      <div class="pill" aria-label="语音气泡"><div class="caption-row"><span class="mark" aria-hidden="true"></span><span class="state-label" hidden></span><div class="main"><span class="strip">正在听</span></div></div></div>
+    </div>
+  </div>
+  <div class="viz-controls" data-player>
+    <button type="button" class="btn" data-play>播放口述示例</button>
+    <button type="button" class="btn btn-ghost" data-next>下一步</button>
+    <button type="button" class="btn btn-ghost" data-minute>跳到第 60 秒</button>
+    <output data-time aria-label="模拟录音时长">0:00</output>
+  </div>
+  <p class="text-small" data-note aria-live="polite">收到第一帧音频后，波形亮起，可以开始说话。</p>
+  <details data-full hidden><summary>查看这次口述的完整文字</summary><p data-result></p></details>
+</div>
+<style>
+#aime-voice-proposal .preview { color-scheme: light dark; margin-block:.65rem .35rem; padding:12px; }
+#aime-voice-proposal .editor, #aime-voice-proposal .pill { font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif; }
+#aime-voice-proposal .editor { color:light-dark(#242426,#eeeef0); background:light-dark(#fff,#27272a); border:1px solid light-dark(#d9d9de,#49494e); border-radius:8px; padding:8px 12px; min-height:52px; box-sizing:border-box; }
+#aime-voice-proposal .editor-label { font-size:11px; color:light-dark(#646469,#b7b7bd); }
+#aime-voice-proposal .editor-line { height:44px; overflow:hidden; font-size:14px; line-height:22px; overflow-wrap:anywhere; }
+#aime-voice-proposal .marked { text-decoration:underline; text-underline-offset:3px; }
+#aime-voice-proposal .caret { display:inline-block; vertical-align:-2px; height:15px; border-left:1.5px solid light-dark(#3474ba,#85b7f3); }
+#aime-voice-proposal .anchor { display:flex; justify-content:center; align-items:end; height:68px; }
+#aime-voice-proposal .pill { --caption-width:94px; box-sizing:border-box; width:var(--caption-width); max-width:100%; height:32px; overflow:hidden; display:inline-flex; align-items:center; color:light-dark(#202024,#f2f2f4); background:light-dark(#f3f3f5,#343438); box-shadow:inset 0 0 0 1px light-dark(#d8d8dd,#535359),0 2px 5px light-dark(#14141a12,#0003); border-radius:16px; }
+#aime-voice-proposal .pill.moving { transition:width 1.4s cubic-bezier(.34,0,.26,1), opacity 140ms ease-out; }
+#aime-voice-proposal .pill.moving.settling { transition-duration:200ms,140ms; }
+#aime-voice-proposal .pill.moving .strip { transition:transform 180ms ease-out; }
+#aime-voice-proposal .caption-row { box-sizing:border-box; width:100%; flex:none; display:flex; align-items:center; gap:6px; padding:0 10px; }
+#aime-voice-proposal .pill[hidden], #aime-voice-proposal .state-label[hidden], #aime-voice-proposal [data-player][hidden] { display:none; }
+#aime-voice-proposal .mark { width:16px; height:16px; flex:none; display:grid; place-items:center; }
+#aime-voice-proposal .mark svg { width:16px; height:16px; }
+#aime-voice-proposal .warn { color:light-dark(#8b530f,#f3b767); }
+#aime-voice-proposal .quiet { color:light-dark(#75757b,#ababaf); }
+#aime-voice-proposal .bars { display:flex; align-items:center; gap:2px; height:16px; }
+#aime-voice-proposal .bars b { width:2px; height:var(--h); border-radius:1px; background:currentColor; }
+#aime-voice-proposal .main { min-width:0; flex:1; height:18px; font-size:13px; font-weight:500; line-height:18px; overflow:clip; white-space:nowrap; }
+#aime-voice-proposal .strip { display:block; width:max-content; }
+#aime-voice-proposal .main.scrolled { mask-image:linear-gradient(to right,transparent,#000 8px); }
+#aime-voice-proposal .state-label { flex:none; font-size:12px; color:light-dark(#545459,#d0d0d5); }
+#aime-voice-proposal [data-time] { font-variant-numeric:tabular-nums; }
+#aime-voice-proposal .pill.departed { opacity:0; }
+@media (prefers-reduced-motion:reduce) {
+  #aime-voice-proposal .pill.moving, #aime-voice-proposal .pill.moving.settling, #aime-voice-proposal .pill.moving .strip { transition:none; }
+}
+</style>
+<script>
+(() => {
+  const root = document.getElementById("aime-voice-proposal");
+  const get = query => root.querySelector(query);
+  const path = get("[data-path]"), scene = get("[data-scene]");
+  const raw = "明天下午三点我们一起过一下设计稿";
+  const finalText = "明天下午三点，我们一起过一下设计稿。";
+  const longText = raw + "再把语音输入的录音、转写和润色几种状态都走一遍";
+  const lead = "明天下午三点，我们一起过一下";
+  const corrected = lead + "设计稿";
+  const agenda = corrected + "，再确认下周的上线时间";
+  // Elapsed seconds belong to one simulated press-and-hold gesture.
+  const frames = [
+    {at:0, kind:"starting", text:"", note:"按下录音键，先显示短气泡。"},
+    {at:0.5, kind:"ready", text:"", note:"麦克风已就绪。"},
+    {at:1, kind:"speaking", text:"明天下午", note:"首批文字原位替换“正在听”。"},
+    {at:2, kind:"speaking", text:"明天下午三点", note:"短气泡刚被填满，开始从中心向两侧展开。"},
+    {at:2.35, kind:"speaking", text:"明天下午三点，我们", note:"继续出字，气泡沿同一条曲线展开。"},
+    {at:2.75, kind:"speaking", text:"明天下午三点，我们一起", note:"字幕留在原位，随气泡展开逐渐显现。"},
+    {at:3.2, kind:"speaking", text:lead + "涉", note:"这一批文字超过一行，气泡展开到最大宽度后开始左移。"},
+    {at:4, kind:"speaking", text:lead + "涉及稿", note:"当前识别结果暂时写成了“涉及稿”。"},
+    {at:5, kind:"speaking", text:corrected, note:"下一次识别把“涉及稿”改回“设计稿”。"},
+    {at:6, kind:"paused", text:corrected, note:"停下来想一想，最后读到的文字留在原处。"},
+    {at:7.5, kind:"speaking", text:corrected + "，再确认", note:"接着说，填满一行时才左移。"},
+    {at:9, kind:"speaking", text:agenda, note:"每批新增文字从右侧接上，旧文字从左侧渐隐。"}
+  ];
+  const continuation = [
+    [12,"。我先把","上周收集到的","反馈整理一下，"], [15,"把几个","容易弄混的地方","标出来。"],
+    [18,"第一处是","录音刚开始","的时候，"], [21,"蓝牙耳机","有时要等","一小会儿，"],
+    [24,"要让人一眼看出","什么时候","可以开口。"], [27,"第二处是","连续说话的","预览，"],
+    [30,"我希望能看到","刚才说的","那几个字。"], [33,"比如说到","一个陌生的","人名，"],
+    [36,"可以当场确认","系统有没有","听对。"], [39,"中间如果","停一下","想想下一句，"],
+    [42,"就把当前这句话","留在原来的","位置。"], [45,"讨论完以后","我们再看","两个例子，"],
+    [48,"一个是给同事","发一条简短的","消息，"], [51,"另一个是","把整段会议记录","口述下来。"],
+    [54,"这两种情况","都按平时的","语速来，"], [57,"最后记得核对","会议的时间","和地点，"],
+    [60,"再把整理好的","纪要","发给大家。"], [65,"对了，","也给下周","新来的同事","留一份。"]
+  ];
+  let full = agenda;
+  for (const [end, ...pieces] of continuation) {
+    const start = frames.at(-1).at;
+    pieces.forEach((words, i) => {
+      const at = start + (end - start) * (i + 1) / pieces.length;
+      full += words;
+      const note = at === 60 ? "已经说了一分钟，录音继续，前面的文字仍在本次转写中。" : "读过的词从左侧移出，新词从右侧接上。";
+      frames.push({at,kind:"speaking",text:full,note});
+    });
+  }
+  frames.push({at:66,kind:"released",text:full,note:"示例在这里松键，最后一行留在原处。"},
+              {at:67,kind:"finished",text:full,note:"这次口述已结束，可以展开查看整段示例文字。"});
+  let frame = 0, timer = null, playing = false;
+  const pill = get(".pill"), anchor = get(".anchor");
+  const viewport = get(".main"), strip = get(".strip");
+  const compactWidth = 94, maximumWidth = 224;
+  let targetWidth = compactWidth, hasTranscript = false, shownFrame = -1;
+
+  function positionCaption() {
+    // The content area tracks the visible shell, including during its transition.
+    const limit = Math.min(maximumWidth, anchor.getBoundingClientRect().width);
+    const atLimit = limit > 0 && pill.getBoundingClientRect().width >= limit;
+    const offset = hasTranscript && atLimit
+      ? Math.max(0, strip.getBoundingClientRect().width - viewport.getBoundingClientRect().width) : 0;
+    viewport.classList.toggle("scrolled", offset > 0);
+    strip.style.transform = "translateX(" + -offset + "px)";
+  }
+  function stop() { clearTimeout(timer); timer = null; playing = false; }
+  function resetDemo() {
+    stop(); frame = 0;
+    shownFrame = -1;
+    get("[data-full]").open = false;
+  }
+  function tick() {
+    timer = setTimeout(() => {
+      frame++;
+      if (frame === frames.length - 1) stop();
+      render();
+      if (playing) tick();
+    }, (frames[frame + 1].at - frames[frame].at) * 1000);
+  }
+  get("[data-play]").addEventListener("click", () => {
+    if (playing) stop();
+    else {
+      if (frame === frames.length - 1) resetDemo();
+      playing = true; tick();
+    }
+    render();
+  });
+  get("[data-next]").addEventListener("click", () => {
+    stop();
+    if (frame === frames.length - 1) resetDemo(); else frame++;
+    render();
+  });
+  get("[data-minute]").addEventListener("click", () => {
+    stop(); frame = frames.findIndex(item => item.at === 60); render();
+  });
+  function render() {
+    const ime = path.value === "ime";
+    for (const option of scene.querySelectorAll("[data-ime]")) option.hidden = option.disabled = !ime;
+    if (scene.selectedOptions[0]?.disabled) scene.value = "ready";
+    let icon = "audio-lines", main = "", label = "", note = "", written = "", marked = ime;
+    let live = false, quiet = false;
+    const demo = scene.value === "demo";
+    get("[data-player]").hidden = !demo;
+    get("[data-play]").textContent = playing ? "暂停演示" : frame === frames.length - 1 ? "重新播放" : frame ? "继续播放" : "播放口述示例";
+    get("[data-next]").textContent = frame === frames.length - 1 ? "回到开头" : frame === frames.length - 3 ? "模拟松键" : "下一步";
+    const seconds = Math.floor(frames[frame].at);
+    get("[data-time]").textContent = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2,"0");
+    switch (scene.value) {
+      case "demo": {
+        const item = frames[frame];
+        const finished = item.kind === "finished";
+        written = ime || finished ? item.text : "";
+        main = item.text || (item.kind === "starting" ? "启动中" : "正在听");
+        if (item.kind === "starting") icon = "mic";
+        live = !!item.text;
+        quiet = item.kind === "paused";
+        if (item.kind === "released" || finished) icon = "ellipsis";
+        note = item.note;
+        break;
+      }
+      case "idle": note = "待机时，输入区域和屏幕底部均可自由使用。"; break;
+      case "model": icon = "download"; main = "正在准备语音模型"; note = "仅在本次录音需要等待模型时出现。后台预热保持安静。"; break;
+      case "warmup": icon = "mic"; main = "启动中"; note = "内置和蓝牙麦克风共用这个等待状态，直到首帧到达。"; break;
+      case "ready": main = "正在听"; note = "收到第一帧音频后，波形亮起，可以开始说话。"; break;
+      case "first":
+      case "medium":
+      case "long": {
+        const words = scene.value === "long" ? longText : scene.value === "medium" ? "明天下午三点，我们一起" : "明天下午";
+        main = words; live = true;
+        quiet = scene.value === "medium";
+        written = ime ? words : "";
+        note = quiet ? "中途停顿，气泡只需容下已经说出的半句话。" : ime ? "两种入口都在气泡中显示最新口述。输入法同时保留可编辑的完整组合文本。" : "气泡显示最新口述，松键后将完整结果送往输入位置。";
+        break;
+      }
+      case "wait": icon = "ellipsis"; main = "转写中"; note = "松开即停止波形，超过 250 毫秒仍无结果时显示这条提示。"; break;
+      case "finish": icon = "ellipsis"; main = raw; live = true; written = ime ? raw : ""; note = "最后一次可见预览留在原处，等待最终结果。"; break;
+      case "refine":
+      case "context":
+        icon = "sparkles"; main = scene.value === "context" ? "正在润色 · 已参考前文" : "正在润色";
+        if (ime) written = raw;
+        else {
+          label = scene.value === "context" ? "润色·已参考前文" : "润色中";
+          main = "明天下午三点，我们一起过一下设计稿"; live = true;
+        }
+        note = ime ? "原文留在组合区，润色完成后替换。" : "润色状态和最新预览共用一行。";
+        break;
+      case "success":
+      case "local":
+        written = scene.value === "success" ? finalText : "明天下午三点";
+        note = ime ? "结果留在带下划线的组合区，可继续修改或确认。" : "示例显示目标应用已收到的结果，浮窗随会话结束收起。";
+        break;
+      case "silent": icon = "mic-off"; main = "未听到语音"; note = "有效录音结束但没有识别内容。中性提示约 1.5 秒后收起。"; break;
+      case "pinyin": written = "设计稿"; note = "口述与当前拼音匹配，更新光标处的候选预览，浮窗随即收起。"; break;
+      case "focus": note = "当前为新的输入框。旧会话结束显示，迟到的转写和润色结果不能在这里重现。"; break;
+      case "cancel": note = "取消或尚未开始采集就快速松键，直接收起浮窗。"; break;
+      case "again": icon = "mic"; main = "启动中"; written = finalText; marked = false; note = "开始下一段时，清除上一段预览、错误和计时器，已确认的正文保留。"; break;
+      case "refineError": icon = "triangle-alert"; main = "已保留原文 · 润色超时"; written = raw; note = "先交代原文去向，再给出实际原因。提示约 3.5 秒。"; break;
+      case "asrError": icon = "triangle-alert"; main = ime ? "转写中断 · 已保留部分文字" : "转写中断 · 请重新录音"; written = ime ? "明天下午三点" : ""; note = ime ? "此例已有可恢复的组合区预览，确实保留后才显示这条提示。" : "此例没有可恢复结果，下一次按键可以直接重试。"; break;
+      case "permission": icon = "mic-off"; main = "请在系统设置允许麦克风"; note = "在系统设置中允许 Aime 使用麦克风。"; break;
+      case "service": icon = "triangle-alert"; main = "语音服务不可用 · 打开 Aime"; note = "在 Aime 设置中可查看详细信息。"; break;
+    }
+    const row = get(".caption-row"), stateLabel = get(".state-label");
+    const departed = demo && frames[frame].kind === "finished";
+    get("[data-full]").hidden = !departed;
+    get("[data-result]").textContent = departed ? written : "";
+    pill.hidden = !main;
+    pill.classList.toggle("departed", departed);
+    pill.setAttribute("aria-hidden", String(departed || !main));
+    stateLabel.textContent = label; stateLabel.hidden = !label;
+    if (strip.textContent !== main) strip.textContent = main;
+    const textWidth = strip.getBoundingClientRect().width;
+    const rowStyle = getComputedStyle(row), gap = parseFloat(rowStyle.columnGap);
+    const chromeWidth = parseFloat(rowStyle.paddingLeft) + parseFloat(rowStyle.paddingRight)
+      + get(".mark").getBoundingClientRect().width + gap
+      + (label ? stateLabel.getBoundingClientRect().width + gap : 0);
+    const needed = Math.ceil(textWidth + chromeWidth);
+    const listening = demo || ["warmup","ready","again"].includes(scene.value);
+    const adjacent = demo && shownFrame >= 0 && (frame === shownFrame || frame === shownFrame + 1);
+    const speaking = demo ? frames[frame].kind === "speaking" : ["first","long"].includes(scene.value);
+    const currentWidth = pill.getBoundingClientRect().width;
+    pill.classList.toggle("moving", adjacent);
+    pill.classList.toggle("settling", live && !speaking);
+    if (speaking) {
+      // A burst of partial transcripts shares one destination and one transition.
+      const heldWidth = adjacent ? targetWidth : compactWidth;
+      targetWidth = needed > heldWidth ? maximumWidth : heldWidth;
+    } else if (live) {
+      // An early pause or release can finish the motion here once the words fit.
+      targetWidth = Math.min(maximumWidth, Math.max(compactWidth, needed, adjacent ? currentWidth : 0));
+    } else {
+      targetWidth = listening ? compactWidth : needed;
+    }
+    pill.style.setProperty("--caption-width", targetWidth + "px");
+    hasTranscript = live;
+    positionCaption();
+    shownFrame = demo ? frame : -1;
+    const mark = get(".mark"); mark.replaceChildren();
+    mark.className = "mark" + (["permission","service","asrError","refineError"].includes(scene.value) ? " warn" : ["warmup","again","silent"].includes(scene.value) ? " quiet" : "");
+    if (icon === "audio-lines") {
+      const bars = document.createElement("span"); bars.className = "bars";
+      for (const height of quiet ? [2,3,3,3,2] : [5,10,15,9,5]) { const bar = document.createElement("b"); bar.style.setProperty("--h",height+"px"); bars.append(bar); }
+      mark.append(bars);
+    } else {
+      const glyph = document.createElement("i"); glyph.setAttribute("data-lucide",icon); mark.append(glyph);
+      globalThis.lucide?.createIcons({attrs:{width:16,height:16}});
+    }
+    get("[data-written]").textContent = written;
+    get("[data-written]").classList.toggle("marked",marked && !!written);
+    const editor = get(".editor-line");
+    editor.scrollTop = editor.scrollHeight;
+    if (get("[data-note]").textContent !== note) get("[data-note]").textContent = note;
+  }
+  function restore(snapshot) {
+    const saved = snapshot?.privateContent;
+    if (saved && [...path.options].some(o => o.value === saved.path) && [...scene.options].some(o => o.value === saved.scene)) {
+      if (scene.value !== saved.scene || path.value !== saved.path) resetDemo();
+      path.value = saved.path; scene.value = saved.scene;
+    }
+    render();
+  }
+  root.addEventListener("change", () => {
+    resetDemo();
+    render();
+    window.openai?.setWidgetState?.({privateContent:{path:path.value,scene:scene.value}})?.catch(() => {});
+  });
+  window.addEventListener("openai:set_globals", event => {
+    if (event.detail?.globals && "widgetState" in event.detail.globals) restore(event.detail.globals.widgetState);
+  });
+  restore(window.openai?.widgetState);
+  new ResizeObserver(positionCaption).observe(viewport);
+})();
+</script>

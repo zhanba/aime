@@ -52,7 +52,9 @@ final class GramInstaller: ObservableObject {
                 try FileManager.default.createDirectory(
                     at: output.deletingLastPathComponent(), withIntermediateDirectories: true
                 )
-                try data.write(to: output, options: .atomic)
+                try await Task.detached(priority: .utility) {
+                    try BinaryResource.install(data, to: output) { GramModel(url: $0) != nil }
+                }.value
                 PinyinEngine.shared.reloadIfChanged()
                 phase = .idle
                 refresh()

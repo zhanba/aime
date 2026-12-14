@@ -25,6 +25,20 @@ public enum RefineStyle: String, CaseIterable, Identifiable, Sendable {
 public struct VoiceRefiner {
     public init() {}
 
+    /// A refinement failure must not look like a transcription failure. Both
+    /// entry points keep the ASR text and display this reason alongside it.
+    public static func failureReason(for error: Error) -> String {
+        switch error {
+        case PinyinError.httpError(401): return "API Key 无效，润色未生效"
+        case PinyinError.httpError(403): return "服务拒绝访问，润色未生效"
+        case PinyinError.httpError(429): return "润色服务请求受限"
+        case PinyinError.notConfigured: return "未配置润色服务"
+        case PinyinError.timeout: return "润色超时"
+        case let error as URLError where error.code == .timedOut: return "润色超时"
+        default: return "润色服务暂不可用"
+        }
+    }
+
     /// 超短文本跳过精修：≤4 字且不含语气/填充词时润色空间几乎为零，
     /// 省掉整次 LLM 往返（这也是用户对延迟最敏感的场景）。
     /// 判定方向保守：误送精修只是维持现状的延迟，误跳过会伤质量。
@@ -98,11 +112,22 @@ public struct VoiceRefiner {
             ))
             return refined
         } catch {
-            RefineLog.log(String(
-                format: "精修失败 耗时%.0fms 原文%d字 model=%@: %@",
-                Date().timeIntervalSince(began) * 1000, transcript.count, config.apiModel,
-                String(describing: error)
-            ))
+            let elapsedMs = Date().timeIntervalSince(began) * 1000
+            let isCancelled = error is CancellationError || (error as? URLError)?.code == .cancelled
+            if isCancelled {
+                RefineLog.log(String(
+                    format: "精修取消 耗时%.0fms 原文%d字 model=%@",
+                    elapsedMs, transcript.count, config.apiModel
+                ))
+            } else {
+                let message = String(
+                    format: "精修失败 耗时%.0fms 原文%d字 model=%@: %@",
+                    elapsedMs, transcript.count, config.apiModel,
+                    String(describing: error)
+                )
+                RefineLog.log(message)
+                ErrorLog.log(message)
+            }
             throw error
         }
     }

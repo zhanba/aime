@@ -32,6 +32,8 @@ aime.app      (菜单栏主应用) ── SwiftUI 设置中心、语音浮层、
 swift run -c release aime-bench --suite testdata --backend <id> [--vad]
 ```
 
+本轮输入法并发、存储与会话边界见 [架构修复说明](architecture-hardening.md)。
+
 ## Daemon 调试
 
 ```sh

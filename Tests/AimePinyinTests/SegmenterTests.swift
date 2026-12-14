@@ -250,4 +250,60 @@ final class DisplayStringTests: XCTestCase {
             "ni hao sh"
         )
     }
+
+    func testMixedCamelCaseEnglishStaysLiteralWhileFollowingPinyinSplitsCleanly() {
+        let swift = PinyinSegmenter.segment("yongSwiftxieyigeshurufa", enabledFuzzyRuleIDs: [])
+        XCTAssertEqual(swift.count, 3)
+        if case .literal(let word) = swift[1].kind {
+            XCTAssertEqual(word, "Swift")
+        } else {
+            XCTFail("Expected literal Swift, got \(swift)")
+        }
+
+        let api = PinyinSegmenter.segment("zheshiyigeAPIjiekou", enabledFuzzyRuleIDs: [])
+        XCTAssertEqual(api.count, 3)
+        if case .literal(let word) = api[1].kind {
+            XCTAssertEqual(word, "API")
+        } else {
+            XCTFail("Expected literal API, got \(api)")
+        }
+    }
+
+    func testTranspositionAndPeerRepairsRecoverCommonTypos() {
+        // hsi：邻键修复为 hai 时，同源换位候选 shi 必须保留在 alternates 中
+        let haihsi = PinyinSegmenter.segment("haihsi", enabledFuzzyRuleIDs: [])
+        if case .pinyin(let syls) = haihsi.first?.kind {
+            XCTAssertEqual(syls.count, 2)
+            XCTAssertTrue(syls[1].text == "shi" || syls[1].fuzzyAlternates.contains("shi"))
+        } else {
+            XCTFail("Expected pinyin for haihsi")
+        }
+
+        // fnagan：首音节换位 fan 后仍触发 n/g 边界变体 fang|an
+        let fnagan = PinyinSegmenter.segment("fnagan", enabledFuzzyRuleIDs: [])
+        if case .pinyin(let syls) = fnagan.first?.kind {
+            let variants = PinyinSegmenter.boundaryVariants(of: syls, enabledFuzzyRuleIDs: [])
+            XCTAssertTrue(variants.contains { $0.map(\.text) == ["fang", "an"] })
+        } else {
+            XCTFail("Expected pinyin for fnagan")
+        }
+
+        // 跨边界换位：youemiyou → you|mei|you, shisah → shi|sha, kanqiali → kan|qi|lai
+        for (raw, expected) in [
+            ("youemiyou", ["you", "mei", "you"]),
+            ("shisah", ["shi", "sha"]),
+            ("kanqiali", ["kan", "qi", "lai"]),
+        ] {
+            let segs = PinyinSegmenter.segment(raw, enabledFuzzyRuleIDs: [])
+            guard case .pinyin(let syls) = segs.first?.kind else {
+                XCTFail("Expected pinyin for \(raw)")
+                continue
+            }
+            let variants = PinyinSegmenter.crossBoundaryTranspositionVariants(of: syls, enabledFuzzyRuleIDs: [])
+            XCTAssertTrue(
+                variants.contains { $0.map(\.text) == expected },
+                "Expected \(expected) in cross-boundary variants of \(raw), got \(variants.map { $0.map(\.text) })"
+            )
+        }
+    }
 }

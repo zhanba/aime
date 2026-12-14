@@ -229,7 +229,34 @@ final class InputSessionTests: XCTestCase {
         key(" ", code: 49)
         XCTAssertEqual(client.text, "你好世界你好世界你好")
         XCTAssertGreaterThan(dictionary.score(of: "你好"), 0)
-        XCTAssertGreaterThan(dictionary.score(of: "世界"), 0)
+        XCTAssertEqual(dictionary.allEntries.map(\.text), ["你好"])
+    }
+
+    func testDefaultCommitsDoNotAccumulateOrdinaryWords() {
+        for word in ["的", "是", "用", "生成", "一", "可以", "来", "个", "麦克风。", "高亮", "容器", "可以用这个来生成一个词。"] {
+            session.commitFinal(word)
+        }
+        XCTAssertTrue(dictionary.allEntries.isEmpty)
+    }
+
+    func testVoiceLearnsNamesOnlyAfterCommit() {
+        session.appendVoiceSegment("我和张一鸣聊了 SwiftUI")
+        key(code: 53)
+        XCTAssertTrue(dictionary.allEntries.isEmpty)
+        session.appendVoiceSegment("我和张一鸣聊了 SwiftUI")
+        key(" ", code: 49)
+        XCTAssertEqual(Set(dictionary.allEntries.map(\.text)), ["张一鸣", "SwiftUI"])
+        XCTAssertTrue(dictionary.allEntries.allSatisfy { $0.source == "term" })
+    }
+
+    func testConfirmedPinyinNameKeepsItsReadingAndBecomesAVoiceHotword() throws {
+        session.confirmedStack = [.init(text: "张一鸣", keys: "zhangyiming", source: .pinyin, explicitlySelected: true)]
+        session.commitFinal("我和张一鸣聊了 SwiftUI")
+        let name = try XCTUnwrap(dictionary.allEntries.first { $0.text == "张一鸣" })
+        XCTAssertEqual(name.source, "term")
+        XCTAssertEqual(name.count, 2)
+        XCTAssertEqual(name.pinyinKey, "zhang yi ming")
+        XCTAssertEqual(dictionary.hotwords(1, lexicon: nil), ["张一鸣"])
     }
 
     func testQuotesShortcutsAndDeactivationCommitChinese() {
@@ -326,16 +353,191 @@ final class InputSessionTests: XCTestCase {
         XCTAssertFalse(session.candidates.contains { $0.text == "取消结果" })
     }
 
-    func testAICompletionKeepsDefaultFirstPageStable() async {
+    func testAICompletionEntersFirstPageBeforeExplicitNavigation() async {
         options.pinyinAIEnabled = true
+        // 1. 短输入无上下文被仲裁降级（.demote）时，不抢第 1 位，但留在第 1 页可见而非埋到第 2 页
         session.conversionProvider = { _, _ in PinyinConversion(best: "新候选") }
         type("shi")
-        let firstPage = Array(session.candidates.prefix(6).map(\.text))
+        let localTop = session.candidates.first?.text
         await session.convertNow("shi", revision: session.revision)
-        XCTAssertEqual(Array(session.candidates.prefix(6).map(\.text)), firstPage)
-        XCTAssertEqual(session.candidates[6].text, "新候选")
+        XCTAssertEqual(session.candidates.first?.text, localTop)
+        let aiIndex = session.candidates.firstIndex { $0.text == "新候选" }
+        XCTAssertNotNil(aiIndex)
+        XCTAssertLessThan(aiIndex ?? 99, 6)
         key(" ", code: 49)
-        XCTAssertEqual(client.text, firstPage[0])
+        XCTAssertEqual(client.text, localTop)
+
+        // 2. 长句（4 音节，不受短词置顶仲裁降级）未翻页/未显式选词时，AI 首选直接置顶第 1 位
+        session.conversionProvider = { _, _ in PinyinConversion(best: "你好世界") }
+        type("nihaoshijie")
+        await session.convertNow("nihaoshijie", revision: session.revision)
+        XCTAssertEqual(session.candidates.first?.text, "你好世界")
+        XCTAssertEqual(session.candidates.first?.kind, .llmBest)
+        key(" ", code: 49)
+        XCTAssertEqual(client.text, (localTop ?? "") + "你好世界")
+    }
+
+    func testCustomVoiceHotkeyFollowsPreferences() {
+        var custom = options
+        custom.voiceHotkey = .rightCommand
+        let host = client!
+        let localSession = InputSession(
+            client: { host }, engine: session.engine, dictionary: dictionary,
+            preferences: { custom }, presentsUI: false, automaticallyConverts: false,
+            secureInputEnabled: { false }, log: { _ in }
+        )
+        let wasAvailable = InputSession.daemonAvailable
+        InputSession.daemonAvailable = true
+        defer { InputSession.daemonAvailable = wasAvailable; localSession.voice.cancel() }
+
+        // 右 Option 不应触发
+        let rightOpt = NSEvent.keyEvent(
+            with: .flagsChanged, location: .zero,
+            modifierFlags: .init(rawValue: NSEvent.ModifierFlags.option.rawValue | 0x40),
+            timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+            isARepeat: false, keyCode: 61
+        )!
+        _ = localSession.handle(rightOpt, client: host)
+        XCTAssertFalse(localSession.voiceRecording)
+
+        // 右 Command 应触发并结束
+        let rightCmdDown = NSEvent.keyEvent(
+            with: .flagsChanged, location: .zero,
+            modifierFlags: .init(rawValue: NSEvent.ModifierFlags.command.rawValue | 0x10),
+            timestamp: 1, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+            isARepeat: false, keyCode: 54
+        )!
+        XCTAssertTrue(localSession.handle(rightCmdDown, client: host))
+        XCTAssertTrue(localSession.voiceRecording)
+
+        let rightCmdUp = NSEvent.keyEvent(
+            with: .flagsChanged, location: .zero, modifierFlags: [],
+            timestamp: 2, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+            isARepeat: false, keyCode: 54
+        )!
+        _ = localSession.handle(rightCmdUp, client: host)
+        XCTAssertFalse(localSession.voiceRecording)
+    }
+
+    func testDefaultPinyinLogRedactsUserContentAndSkipsIdleFocusNoise() async {
+        var logs: [String] = []
+        var prefs = options
+        prefs.pinyinAIEnabled = true
+        prefs.debugLogContent = false
+        let host = client!
+        let localSession = InputSession(
+            client: { host }, engine: session.engine, dictionary: dictionary,
+            preferences: { prefs }, presentsUI: false, automaticallyConverts: false,
+            secureInputEnabled: { false }, log: { logs.append($0) }
+        )
+        localSession.conversionProvider = { _, _ in PinyinConversion(best: "你好世界") }
+
+        // 空态焦点切换不应产生日志噪声
+        localSession.activateServer(nil)
+        localSession.deactivateServer(nil)
+        XCTAssertTrue(logs.isEmpty)
+
+        // 解码与上屏日志不得包含明文拼音或明文汉字
+        for ch in "nihaoshijie" {
+            let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                     windowNumber: 0, context: nil, characters: String(ch),
+                                     charactersIgnoringModifiers: String(ch), isARepeat: false, keyCode: 0)!
+            _ = localSession.handle(e, client: host)
+        }
+        await localSession.convertNow("nihaoshijie", revision: localSession.revision)
+        let space = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                     windowNumber: 0, context: nil, characters: " ",
+                                     charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49)!
+        _ = localSession.handle(space, client: host)
+        XCTAssertFalse(logs.isEmpty)
+        XCTAssertFalse(logs.contains { $0.contains("nihaoshijie") || $0.contains("你好世界") })
+        XCTAssertTrue(logs.contains { $0.contains("rawLen=11") })
+    }
+
+    func testStructuredPinyinLogIncludesDiagnosticsAndBacktrackRetry() async {
+        var logs: [String] = []
+        var prefs = options
+        prefs.pinyinAIEnabled = true
+        // 默认开启内容级诊断日志（InputPreferences.debugLogContent 默认 true）
+        XCTAssertTrue(InputPreferences().debugLogContent)
+        prefs.debugLogContent = true
+        let host = client!
+        let localSession = InputSession(
+            client: { host }, engine: session.engine, dictionary: dictionary,
+            preferences: { prefs }, presentsUI: false, automaticallyConverts: false,
+            secureInputEnabled: { false }, log: { logs.append($0) }
+        )
+        localSession.conversionProvider = { _, _ in PinyinConversion(best: "方案", alternative: "反感") }
+
+        func sendChars(_ text: String) {
+            for ch in text {
+                let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                         windowNumber: 0, context: nil, characters: String(ch),
+                                         charactersIgnoringModifiers: String(ch), isARepeat: false, keyCode: 0)!
+                _ = localSession.handle(e, client: host)
+            }
+        }
+        func sendKey(_ chars: String = "", code: UInt16, modifiers: NSEvent.ModifierFlags = []) {
+            let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                                     windowNumber: 0, context: nil, characters: chars,
+                                     charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)!
+            _ = localSession.handle(e, client: host)
+        }
+
+        // 1. 首次输入并上屏：应输出单行结构化「解码」与「上屏」日志
+        sendChars("fangan")
+        await localSession.convertNow("fangan", revision: localSession.revision)
+        sendKey(" ", code: 49)
+
+        let decodeLine = logs.first { $0.hasPrefix("解码 ") }
+        XCTAssertNotNil(decodeLine)
+        XCTAssertTrue(decodeLine?.contains("raw=fangan") == true)
+        XCTAssertTrue(decodeLine?.contains("out=方案|反感") == true)
+        XCTAssertTrue(decodeLine?.contains("src=local") == true)
+        XCTAssertTrue(decodeLine?.contains("ctxSrc=") == true)
+
+        let firstCommitLine = logs.first { $0.hasPrefix("上屏 ") }
+        XCTAssertNotNil(firstCommitLine)
+        XCTAssertTrue(firstCommitLine?.contains("raw=fangan") == true)
+        XCTAssertTrue(firstCommitLine?.contains("chosen=方案") == true)
+        XCTAssertTrue(firstCommitLine?.contains("localTop=") == true)
+        XCTAssertTrue(firstCommitLine?.contains("aiTop=方案|反感") == true)
+        XCTAssertTrue(firstCommitLine?.contains("aiStatus=ready") == true)
+        XCTAssertTrue(firstCommitLine?.contains("host=") == true)
+
+        // 2. Shift+Space 回改应记录「回改」日志
+        sendKey(" ", code: 49, modifiers: .shift)
+        XCTAssertTrue(logs.contains { $0.hasPrefix("回改 prev=方案 raw=fangan") })
+        // 重新上屏「方案」
+        sendKey(" ", code: 49)
+
+        // 3. 退格删掉刚上屏的词再重打同拼音选第 2 候选：应标注 retry=backtrack(prev=方案)
+        sendKey("", code: 51)
+        sendKey("", code: 51)
+        sendChars("fangan")
+        await localSession.convertNow("fangan", revision: localSession.revision)
+        sendKey("2", code: 19)
+
+        let retryLine = logs.last { $0.hasPrefix("上屏 ") }
+        XCTAssertTrue(retryLine?.contains("retry=backtrack(prev=方案)") == true)
+
+        // 4. 解码返回空结果时应记录「解码未命中」
+        localSession.conversionProvider = { _, _ in nil }
+        sendChars("ceshi")
+        await localSession.convertNow("ceshi", revision: localSession.revision)
+        XCTAssertTrue(logs.contains { $0.hasPrefix("解码未命中 raw=ceshi") && $0.contains("status=empty") })
+    }
+
+    func testManualUserDictionaryWordStaysTopCandidateAboveAI() async {
+        options.pinyinAIEnabled = true
+        dictionary.record("反感", source: "manual", pinyinKey: "fan gan")
+        session.conversionProvider = { _, _ in PinyinConversion(best: "方案") }
+        type("fangan")
+        await session.convertNow("fangan", revision: session.revision)
+        XCTAssertEqual(session.candidates.first?.text, "反感")
+        XCTAssertTrue(session.candidates.contains { $0.text == "方案" && $0.kind == .llmBest })
+        key(" ", code: 49)
+        XCTAssertEqual(client.text, "反感")
     }
 
     func testCancelledPartialCompositionDoesNotLearnUncommittedWords() throws {
@@ -346,12 +548,13 @@ final class InputSessionTests: XCTestCase {
         XCTAssertEqual(client.text, "")
     }
 
-    func testExplicitChoiceHasMoreLearningWeightThanDefaultAcceptance() throws {
+    func testOnlyExplicitChoiceIsLearned() throws {
         type("fangan")
         key(" ", code: 49)
         type("fangan")
         try choose("反感")
-        XCTAssertEqual(dictionary.allEntries.first { $0.text == "方案" }?.count, 1)
+        XCTAssertEqual(dictionary.allEntries.map(\.text), ["反感"])
+        XCTAssertEqual(dictionary.allEntries.first?.source, "selected")
         XCTAssertEqual(dictionary.allEntries.first { $0.text == "反感" }?.count, 2)
     }
 
@@ -365,5 +568,177 @@ final class InputSessionTests: XCTestCase {
             XCTAssertLessThanOrEqual(hosting.fittingSize.width, availableWidth)
             XCTAssertGreaterThan(hosting.fittingSize.height, 20)
         }
+    }
+}
+
+extension InputSessionTests {
+    private func useBackgroundAnalysis() {
+        let engine = session.engine
+        session = InputSession(client: { [unowned self] in self.client }, engine: engine, dictionary: dictionary,
+                               preferences: { [unowned self] in self.options }, presentsUI: false,
+                               automaticallyConverts: false, asynchronousAnalysis: true,
+                               secureInputEnabled: { false }, log: { _ in })
+    }
+
+    func testImmediateSpaceWaitsForLatestBackgroundAnalysis() {
+        useBackgroundAnalysis()
+        type("nihao")
+        key(" ", code: 49)
+        XCTAssertEqual(client.text, "你好")
+        dictionary.waitForPendingWrites()
+        XCTAssertTrue(dictionary.allEntries.isEmpty)
+    }
+
+    func testCancelledBackgroundAnalysisCannotRestoreComposition() async throws {
+        useBackgroundAnalysis()
+        type("nihaoshijie")
+        key(code: 53)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(client.text, "")
+        XCTAssertTrue(session.candidates.isEmpty)
+        XCTAssertNil(session.localJob)
+    }
+
+    func testBackgroundAnalysisPreservesRapidEditsAndPartialSelection() {
+        useBackgroundAnalysis()
+        type("nihaox")
+        key(code: 51)
+        type("shijie")
+        session.resolveLocalAnalysis()
+        XCTAssertEqual(session.rawBuffer, "nihaoshijie")
+        let index = session.candidates.firstIndex { $0.text == "你好" }
+        XCTAssertNotNil(index)
+        if let index {
+            session.selectCandidate(at: index)
+            key(" ", code: 49)
+            XCTAssertEqual(client.text, "你好世界")
+        }
+        dictionary.waitForPendingWrites()
+    }
+
+    func testMouseJumpAndMidSentenceBackspaceDoesNotPoisonContext() {
+        session.commitFinal("rea有针对特定类型的视频吗", recordLearning: false, predictAfter: false)
+        XCTAssertEqual(client.text, "rea有针对特定类型的视频吗")
+        XCTAssertEqual(session.recentCommitted, "rea有针对特定类型的视频吗")
+
+        // 模拟鼠标点到「针对」后（location=6）并按两次退格删掉「针对」
+        client.selection = NSRange(location: 6, length: 0)
+        key(code: 51)
+        client.text = "rea有针特定类型的视频吗"
+        client.selection = NSRange(location: 5, length: 0)
+        key(code: 51)
+        client.text = "rea有特定类型的视频吗"
+        client.selection = NSRange(location: 4, length: 0)
+
+        XCTAssertEqual(session.recentCommitted, "")
+        XCTAssertEqual(session.resolvedCursorPrefix(), "rea有")
+        XCTAssertEqual(session.lastContextSource, "weak_screen")
+    }
+
+    func testMouseJumpToEarlierMultiCJKPositionDoesNotTriggerBufferOverride() {
+        session.commitFinal("rea有针对特定类型的视频吗", recordLearning: false, predictAfter: false)
+        client.selection = NSRange(location: 6, length: 0)
+
+        XCTAssertEqual(session.resolvedCursorPrefix(), "rea有针对")
+        XCTAssertEqual(session.lastContextSource, "screen")
+        XCTAssertEqual(session.recentCommitted, "")
+    }
+
+    func testWeakScreenCJKMismatchDoesNotFallbackToStaleBuffer() {
+        client.text = "rea有特定类型的视频吗"
+        client.selection = NSRange(location: 4, length: 0)
+        session.recentCommitted = "rea有针对特定类型的视"
+        session.recentCommittedCursor = nil
+
+        XCTAssertEqual(session.resolvedCursorPrefix(), "rea有")
+        XCTAssertEqual(session.lastContextSource, "weak_screen")
+    }
+
+    func testPureASCIIScreenStillFallsBackToRecentCommitted() {
+        client.text = "> "
+        client.selection = NSRange(location: 2, length: 0)
+        session.recentCommitted = "帮我把这个"
+        session.recentCommittedCursor = nil
+
+        XCTAssertEqual(session.resolvedCursorPrefix(), "帮我把这个")
+        XCTAssertEqual(session.lastContextSource, "buffer_fallback")
+    }
+
+    func testShortInputLowMarginDemotionAndCandidateSecondSlotOrdering() async {
+        options.pinyinAIEnabled = true
+        type("shi")
+        let localTop = session.candidates.first?.text ?? ""
+        XCTAssertFalse(localTop.isEmpty)
+
+        // 有上下文时，低置信度（margin < 0.8 或不在 top2 且 margin < 1.5）应降级，高置信度放行
+        XCTAssertTrue(session.shouldDemoteLocalTop("陌生词", context: "今天天气不错", margin: 1.2))
+        XCTAssertFalse(session.shouldDemoteLocalTop("陌生词", context: "今天天气不错", margin: 2.5))
+        XCTAssertTrue(session.shouldDemoteLocalTop("备选词", context: "今天天气不错", margin: 0.4))
+        XCTAssertFalse(session.shouldDemoteLocalTop(localTop, context: "今天天气不错", margin: 0.1))
+
+        // 无上下文降级时，AI 首选紧跟在 localTop 之后占第 2 位
+        session.conversionProvider = { _, _ in PinyinConversion(best: "AI首选", alternative: "AI备选") }
+        await session.convertNow("shi", revision: session.revision)
+        XCTAssertEqual(session.candidates.prefix(2).map(\.text), [localTop, "AI首选"])
+
+        // 结束当前组合、带上下文重新起打：放行且与 localTop 分歧时，localTop 占第 2 位、AI 备选排第 3 位
+        key(code: 53) // Esc
+        client.text = "今天天气不错"
+        client.selection = NSRange(location: 6, length: 0)
+        type("shi")
+        await session.convertNow("shi", revision: session.revision)
+        XCTAssertEqual(session.candidates.prefix(3).map(\.text), ["AI首选", localTop, "AI备选"])
+    }
+
+    func testDigitSelectionWithinGracePeriodUsesPreAISnapshot() async {
+        options.pinyinAIEnabled = true
+        var clock = Date(timeIntervalSince1970: 1_000)
+        session.now = { clock }
+        client.text = "今天天气不错"
+        client.selection = NSRange(location: 6, length: 0)
+
+        type("shi")
+        XCTAssertGreaterThanOrEqual(session.candidates.count, 2)
+        let preSecond = session.candidates[1].text
+
+        session.conversionProvider = { _, _ in PinyinConversion(best: "AI插队", alternative: "AI备选") }
+        await session.convertNow("shi", revision: session.revision)
+        XCTAssertEqual(session.candidates.first?.text, "AI插队")
+
+        // 200ms (< 350ms 保护窗) 内按 2：命中 AI 重排前看到的第 2 候选，而非被顶下来的旧第 1 候选
+        clock = clock.addingTimeInterval(0.20)
+        key("2", code: 19)
+        XCTAssertEqual(client.text, "今天天气不错" + preSecond)
+    }
+
+    func testBacktrackUnlearnsMisselectionAndDemotesRejectedCandidate() async {
+        options.pinyinAIEnabled = true
+        var clock = Date(timeIntervalSince1970: 2_000)
+        session.now = { clock }
+        client.text = "其他的"
+        client.selection = NSRange(location: 3, length: 0)
+
+        type("shi")
+        session.conversionProvider = { _, _ in PinyinConversion(best: "错词", alternative: "备选") }
+        await session.convertNow("shi", revision: session.revision)
+        XCTAssertEqual(session.candidates.first?.text, "错词")
+
+        // 超过保护窗后显式按 1 误选「错词」→ 写入用户词库
+        clock = clock.addingTimeInterval(0.50)
+        key("1", code: 18)
+        XCTAssertEqual(client.text, "其他的错词")
+        XCTAssertGreaterThan(dictionary.score(of: "错词"), 0)
+
+        // 1 秒后退格删掉 → 撤销用户词库写入
+        clock = clock.addingTimeInterval(1.0)
+        key(code: 51) // Backspace (passthrough)
+        XCTAssertEqual(dictionary.score(of: "错词"), 0)
+
+        // 立即重打相同拼音：即便 AI 仍返回「错词」，也不得再放回第 1 位
+        client.text = "其他的"
+        client.selection = NSRange(location: 3, length: 0)
+        type("shi")
+        await session.convertNow("shi", revision: session.revision)
+        XCTAssertNotEqual(session.candidates.first?.text, "错词")
     }
 }

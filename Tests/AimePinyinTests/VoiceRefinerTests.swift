@@ -86,4 +86,14 @@ final class VoiceRefinerTests: XCTestCase {
         XCTAssertFalse(VoiceRefiner.canSkipRefine(""))
         XCTAssertFalse(VoiceRefiner.canSkipRefine("   "))
     }
+
+    func testFailureFeedbackDistinguishesAuthenticationFromTransientFailures() {
+        XCTAssertEqual(VoiceRefiner.failureReason(for: PinyinError.httpError(401)), "API Key 无效，润色未生效")
+        XCTAssertEqual(VoiceRefiner.failureReason(for: PinyinError.httpError(429)), "润色服务请求受限")
+        XCTAssertEqual(VoiceRefiner.failureReason(for: PinyinError.timeout), "润色超时")
+        XCTAssertEqual(VoiceRefiner.failureReason(for: URLError(.timedOut)), "润色超时")
+        // Never label an outage as a bad key or expose raw network error details.
+        XCTAssertEqual(VoiceRefiner.failureReason(for: PinyinError.httpError(500)), "润色服务暂不可用")
+        XCTAssertEqual(VoiceRefiner.failureReason(for: URLError(.notConnectedToInternet)), "润色服务暂不可用")
+    }
 }

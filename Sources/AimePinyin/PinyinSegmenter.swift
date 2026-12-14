@@ -213,8 +213,13 @@ public enum PinyinSegmenter {
                 }
             }
 
-            // 兜底：单个小写字母透传（高代价，仅当无法成拼音）
-            relax(position + 1, cost: 3.0, from: position, kind: .literal(String(char)))
+            // 兜底：单个小写字母透传。
+            // 若紧接在已有 literal 之后（如 CamelCase 英文词 Swift/Mac/Git/Xcode），用较低的
+            // 延续代价 0.65：正常中文音节（≥2 字母代价 1.0 < 0.65×2）仍能精准切回拼音（APIjiekou），
+            // 而非拼音英文尾巴（Swift 的 wift）保留为英文而非硬修成错拼拼音（嗌法）。
+            let continuesLiteral: Bool
+            if case .literal = dp[position]?.kind { continuesLiteral = true } else { continuesLiteral = false }
+            relax(position + 1, cost: continuesLiteral ? 0.65 : 3.0, from: position, kind: .literal(String(char)))
         }
 
         // 回溯
@@ -258,6 +263,13 @@ public enum PinyinSegmenter {
                     alternates += (SpellingTransforms.deletionMap[typed] ?? []).filter { $0 != text }
                 case .insertion:
                     alternates += SpellingTransforms.insertionRepairs(of: Array(typed)).filter { $0 != text }
+                case .keyAdjacent, .transposition:
+                    let typedChars = Array(typed)
+                    let peers = QwertyAdjacency.transpositionRepairs(of: typedChars)
+                        + QwertyAdjacency.substitutionRepairs(of: typedChars)
+                    for candidate in peers where candidate != text && PinyinTable.isValid(candidate) && !alternates.contains(candidate) {
+                        alternates.append(candidate)
+                    }
                 default:
                     break
                 }
@@ -325,7 +337,8 @@ public extension PinyinSegmenter {
             guard variants.count < 3 else { break }
             let a = syllables[index]
             let b = syllables[index + 1]
-            guard a.source == .exact, b.source == .exact, !b.boundaryBefore else { continue }
+            let aAllowed = a.source == .exact || a.source == .transposition
+            guard aAllowed, b.source == .exact, !b.boundaryBefore else { continue }
             let aText = a.text
             let bText = b.text
             var replacement: (String, String)?
@@ -347,8 +360,11 @@ public extension PinyinSegmenter {
 
             if let (newA, newB) = replacement {
                 var variant = syllables
-                variant[index] = makeSyllable(newA)
-                variant[index].boundaryBefore = a.boundaryBefore
+                var firstSyl = makeSyllable(newA)
+                firstSyl.source = a.source
+                firstSyl.typed = a.typed
+                firstSyl.boundaryBefore = a.boundaryBefore
+                variant[index] = firstSyl
                 variant[index + 1] = makeSyllable(newB)
                 variants.append(variant)
             }
@@ -371,6 +387,77 @@ public extension PinyinSegmenter {
                 variant.replaceSubrange(index ... index, with: [first, makeSyllable(tail)])
                 variants.append(variant)
                 break
+            }
+        }
+        return variants
+    }
+
+    /// 跨边界相邻换位变体：打快时把相邻两音节交界处的两字母按反，主切分恰好拆出合法但生僻的
+    /// exact/partial 序列（you|e|mi|you → you|mei|you、shi|sa|h → shi|sha、kan|qia|li → kan|qi|lai）。
+    /// 生成的替换音节标记 `.transposition`，调用方可按需施加换位惩罚，确保不误伤正常拼音。
+    static func crossBoundaryTranspositionVariants(
+        of syllables: [Syllable],
+        enabledFuzzyRuleIDs: Set<String> = FuzzyRule.defaultEnabled
+    ) -> [[Syllable]] {
+        guard syllables.count >= 2 else { return [] }
+        var variants: [[Syllable]] = []
+        var seenKeys: Set<String> = [syllables.map(\.text).joined(separator: " ")]
+
+        for index in 0 ..< syllables.count - 1 {
+            guard variants.count < 2 else { break }
+            let a = syllables[index]
+            let b = syllables[index + 1]
+            guard !b.boundaryBefore else { continue }
+            guard (a.source == .exact && (b.source == .exact || b.source == .partial)) else { continue }
+            let aChars = Array(a.typed)
+            let bChars = Array(b.typed)
+            guard !aChars.isEmpty, !bChars.isEmpty else { continue }
+            var swapped = aChars + bChars
+            let pivot = aChars.count - 1
+            guard swapped[pivot] != swapped[pivot + 1] else { continue }
+            swapped.swapAt(pivot, pivot + 1)
+            let combined = String(swapped)
+
+            // 1. 合并成单个合法音节（严格减少音节数或消除句尾 partial：e|mi→mei、sa|h→sha）
+            if swapped.count <= PinyinTable.maxSyllableLength, PinyinTable.isValid(combined) {
+                var variant = syllables
+                let merged = Syllable(
+                    text: combined, typed: a.typed + b.typed,
+                    fuzzyAlternates: FuzzyExpander.variants(of: combined, enabledRuleIDs: enabledFuzzyRuleIDs),
+                    source: .transposition, boundaryBefore: a.boundaryBefore
+                )
+                variant.replaceSubrange(index ... (index + 1), with: [merged])
+                let key = variant.map(\.text).joined(separator: " ")
+                if seenKeys.insert(key).inserted {
+                    variants.append(variant)
+                    continue
+                }
+            }
+
+            // 2. 重拆为两个合法音节（如 qia|li → qi|lai），仅在两个原音节均为 exact 时尝试
+            guard b.source == .exact, swapped.count >= 3 else { continue }
+            for splitAt in 1 ..< swapped.count {
+                let left = String(swapped[..<splitAt])
+                let right = String(swapped[splitAt...])
+                guard (left != a.text || right != b.text),
+                      PinyinTable.isValid(left), PinyinTable.isValid(right) else { continue }
+                var variant = syllables
+                let firstSyl = Syllable(
+                    text: left, typed: left,
+                    fuzzyAlternates: FuzzyExpander.variants(of: left, enabledRuleIDs: enabledFuzzyRuleIDs),
+                    source: .transposition, boundaryBefore: a.boundaryBefore
+                )
+                let secondSyl = Syllable(
+                    text: right, typed: right,
+                    fuzzyAlternates: FuzzyExpander.variants(of: right, enabledRuleIDs: enabledFuzzyRuleIDs),
+                    source: .transposition
+                )
+                variant.replaceSubrange(index ... (index + 1), with: [firstSyl, secondSyl])
+                let key = variant.map(\.text).joined(separator: " ")
+                if seenKeys.insert(key).inserted {
+                    variants.append(variant)
+                    break
+                }
             }
         }
         return variants

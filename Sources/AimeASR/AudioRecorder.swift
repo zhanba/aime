@@ -1,3 +1,4 @@
+import AimeObjCSupport
 import AVFoundation
 import Accelerate
 import CoreAudio
@@ -43,7 +44,7 @@ public final class AudioRecorder {
 /// 3. AVAudioEngine 的 inputNode 一旦实例化无法可靠改设备（格式焊死），
 ///    指定内置麦克风须走 AVCaptureSession。
 /// 对策按 BluetoothMicStrategy 二选一：耳机麦克风（录完短暂保温后归还）/ 改用内置麦。
-/// 配置变化后先观察 buffer 是否停滞，停了才重建（无条件重建会二次触发提示音）。
+/// 配置变化若已停机则立即原地恢复；仍在运行时观察 buffer，避免不必要的重启。
 final class CaptureCore {
     static let shared = CaptureCore()
 
@@ -85,6 +86,9 @@ final class CaptureCore {
     private var diagMaxRMS: Float = 0
     private var diagWindowFrames: UInt64 = 0
     private var engineStartedAt: Date?
+    private var captureRequestedAt: Date?
+    /// 本次会话内的销毁重建次数（仅在 queue 上访问，防止反复配置变化导致无限重建）
+    private var rebuildCount = 0
 
     func acquire(for recorder: AudioRecorder) throws {
         try queue.sync {
@@ -106,7 +110,9 @@ final class CaptureCore {
             diagFrames = 0
             diagMaxRMS = 0
             diagWindowFrames = 0
+            rebuildCount = 0
             engineStartedAt = Date()
+            captureRequestedAt = engineStartedAt
 
             if !wantBuiltin, let engine, engine.isRunning,
                engineDeviceID == Self.defaultInputDeviceID() {
@@ -153,9 +159,7 @@ final class CaptureCore {
     /// 音频线程回调：分发 buffer、更新电平与诊断计数。
     /// 计数在丢弃判断之前：保温期链路心跳也要被停滞检测看到。
     private func consume(_ buffer: AVAudioPCMBuffer, sampleRate: Double) {
-        if diagFrames == 0, let startedAt = engineStartedAt {
-            Self.dlog(String(format: "首个音频块到达，距引擎启动 %.0fms", Date().timeIntervalSince(startedAt) * 1000))
-        }
+        let wasFirstFrame = (diagFrames == 0)
         diagFrames += UInt64(buffer.frameLength)
         sinkLock.lock()
         let sink = bufferSink
@@ -165,6 +169,13 @@ final class CaptureCore {
         let isBluetooth = activeInputIsBluetooth
         sinkLock.unlock()
         guard let sink else { return } // 保温期：丢弃数据，只维持链路
+        if wasFirstFrame, let startedAt = engineStartedAt {
+            let now = Date()
+            Self.dlog(String(format: "首个音频块到达，距引擎启动 %.0fms 距请求录音 %.0fms 块=%d帧",
+                              now.timeIntervalSince(startedAt) * 1000,
+                              now.timeIntervalSince(captureRequestedAt ?? startedAt) * 1000,
+                              buffer.frameLength))
+        }
         ready?(isBluetooth)
         sink(buffer)
         let rms = Self.rawRMS(of: buffer)
@@ -187,14 +198,24 @@ final class CaptureCore {
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
         if let engine {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
+            _ = try? Self.tryObjC {
+                engine.inputNode.removeTap(onBus: 0)
+                engine.stop()
+            }
             self.engine = nil
         }
         engineDeviceID = nil
         captureSession?.stopRunning()
         captureSession = nil
         captureDelegate = nil
+    }
+
+    /// 把 AVAudioEngine 内部抛出的 ObjC NSException 转为普通 Swift Error，避免直接 SIGABRT。
+    private static func tryObjC(_ body: () -> Void) throws {
+        var objcError: NSError?
+        guard AimeCatchObjCException(body, &objcError) else {
+            throw objcError ?? AimeError.microphoneUnavailable
+        }
     }
 
     // MARK: - 系统默认输入（AVAudioEngine）
@@ -204,43 +225,89 @@ final class CaptureCore {
     /// 切换后渲染链失效且不自愈），必须主动探测并恢复。
     private func startEngine(attempt: Int = 0) throws {
         let engine = AVAudioEngine()
-        let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
+        var inputFormat: AVAudioFormat?
+        var inputNode: AVAudioInputNode?
+        do {
+            try Self.tryObjC {
+                let node = engine.inputNode
+                inputNode = node
+                inputFormat = node.outputFormat(forBus: 0)
+            }
+        } catch {
+            Self.dlog("引擎初始化异常（第 \(attempt) 次）: \(error.localizedDescription)")
             if attempt < 3 {
                 Thread.sleep(forTimeInterval: 0.15)
                 return try startEngine(attempt: attempt + 1)
             }
             throw AimeError.microphoneUnavailable
         }
-        installTap(on: input, format: format)
-        engine.prepare()
-        try engine.start()
-        Self.dlog("引擎启动 设备=\(Self.defaultInputDeviceName()) 格式=\(format.sampleRate)Hz/\(format.channelCount)ch")
+        guard let input = inputNode, let format = inputFormat,
+              format.sampleRate > 0, format.channelCount > 0 else {
+            if attempt < 3 {
+                Thread.sleep(forTimeInterval: 0.15)
+                return try startEngine(attempt: attempt + 1)
+            }
+            throw AimeError.microphoneUnavailable
+        }
+        do {
+            try installTap(on: input, nominalSampleRate: format.sampleRate)
+        } catch {
+            Self.dlog("装 tap 异常（第 \(attempt) 次）: \(error.localizedDescription)")
+            if attempt < 3 {
+                Thread.sleep(forTimeInterval: 0.15)
+                return try startEngine(attempt: attempt + 1)
+            }
+            throw AimeError.microphoneUnavailable
+        }
         self.engine = engine
-        engineStartedAt = Date()
         engineDeviceID = Self.defaultInputDeviceID()
+        // Subscribe before start: Bluetooth can change the format during activation.
         observer = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
-        ) { [weak self] _ in
-            self?.handleConfigurationChange()
+        ) { [weak self, weak engine] _ in
+            guard let engine else { return }
+            self?.handleConfigurationChange(for: engine)
         }
+        do {
+            try Self.tryObjC { engine.prepare() }
+            try engine.start()
+        } catch {
+            teardown()
+            if attempt < 3 {
+                Self.dlog("引擎启动失败（第 \(attempt) 次），重试: \(error.localizedDescription)")
+                Thread.sleep(forTimeInterval: 0.15)
+                return try startEngine(attempt: attempt + 1)
+            }
+            throw error
+        }
+        Self.dlog("引擎启动 设备=\(Self.defaultInputDeviceName()) 格式=\(format.sampleRate)Hz/\(format.channelCount)ch")
+        engineStartedAt = Date()
         scheduleAliveCheck(after: 0.6, attempt: 0)
     }
 
     /// 仅在 queue 上调用。
-    private func installTap(on input: AVAudioInputNode, format: AVAudioFormat) {
-        let sampleRate = format.sampleRate
-        input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
-            self?.consume(buffer, sampleRate: sampleRate)
+    /// format 传 nil 让 AVAudioInputNode 自动对齐当前硬件输出格式，避免蓝牙采样率在
+    /// outputFormat 与 installTap 之间切换导致 format mismatch 抛出 NSException。
+    private func installTap(on input: AVAudioInputNode, nominalSampleRate: Double) throws {
+        // At 16 kHz, 4096 frames batch 256 ms before the first callback. Request
+        // the documented minimum of 100 ms; the actual size is chosen by Core Audio.
+        let bufferSize = AVAudioFrameCount(max(512, ceil(nominalSampleRate * 0.1)))
+        try Self.tryObjC {
+            input.installTap(onBus: 0, bufferSize: bufferSize, format: nil) { [weak self] buffer, _ in
+                let rate = buffer.format.sampleRate > 0 ? buffer.format.sampleRate : nominalSampleRate
+                self?.consume(buffer, sampleRate: rate)
+            }
         }
     }
 
-    private func handleConfigurationChange() {
-        queue.async { [weak self] in
-            guard let self, self.engine != nil else { return }
-            Self.dlog("音频设备配置变化，观察采集是否存活")
-            self.scheduleAliveCheck(after: 0.3, attempt: 0)
+    private func handleConfigurationChange(for changedEngine: AVAudioEngine) {
+        // Never manipulate the engine on Apple's notification queue. Ignore a
+        // delayed notification from an engine replaced by a newer recording.
+        queue.async { [weak self, weak changedEngine] in
+            guard let self, let changedEngine, self.engine === changedEngine else { return }
+            let delay = changedEngine.isRunning ? 0.3 : 0
+            Self.dlog(delay == 0 ? "音频设备配置变化，引擎已停止，立即恢复" : "音频设备配置变化，观察采集是否存活")
+            self.scheduleAliveCheck(after: delay, attempt: 0)
         }
     }
 
@@ -251,29 +318,36 @@ final class CaptureCore {
         aliveCheck?.cancel()
         let reference = diagFrames
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.engine != nil else { return }
-            guard self.diagFrames == reference else { return } // 采集正常流动
+            guard let self, let engine = self.engine else { return }
+            // A final queued buffer can arrive after the engine stopped. It
+            // must not make us treat a stopped engine as healthy.
+            guard !engine.isRunning || self.diagFrames == reference else { return }
             guard self.owner != nil else {
                 // 保温期没人用，链路死了就直接放掉，不为空转重建
                 self.teardown()
                 return
             }
-            guard attempt < 4 else {
+            guard attempt < 4, self.rebuildCount < 4 else {
                 Self.dlog("采集停滞且多次恢复无效，放弃")
                 return
             }
             if attempt == 0 {
                 Self.dlog("采集停滞，原地恢复（重装 tap + restart）")
-                self.recoverInPlace()
+                if self.recoverInPlace() {
+                    self.scheduleAliveCheck(after: 0.6, attempt: attempt + 1)
+                    return
+                }
+                Self.dlog("原地恢复失败，立即销毁重建")
             } else {
                 Self.dlog("原地恢复无效，销毁重建（第 \(attempt) 次）")
-                self.teardown()
-                do {
-                    try self.startEngine()
-                    return // startEngine 已排了新的看门狗
-                } catch {
-                    Self.dlog("引擎重建失败: \(error)")
-                }
+            }
+            self.rebuildCount += 1
+            self.teardown()
+            do {
+                try self.startEngine()
+                return // startEngine 已排了新的看门狗
+            } catch {
+                Self.dlog("引擎重建失败: \(error)")
             }
             self.scheduleAliveCheck(after: 0.6, attempt: attempt + 1)
         }
@@ -283,22 +357,33 @@ final class CaptureCore {
 
     /// 仅在 queue 上调用。同一引擎上按当前设备格式重装 tap 并重启——
     /// Apple 对配置变化的建议处理方式，不销毁 AUHAL，避免二次 HFP 激活。
-    private func recoverInPlace() {
-        guard let engine else { return }
-        let input = engine.inputNode
-        input.removeTap(onBus: 0)
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
-            Self.dlog("原地恢复：格式无效 \(format.sampleRate)Hz，交给下一级重建")
-            return
-        }
-        installTap(on: input, format: format)
-        engine.prepare()
+    /// 返回是否成功重启；失败时调用方应立即销毁重建，不必等待下一轮看门狗。
+    private func recoverInPlace() -> Bool {
+        guard let engine else { return false }
         do {
+            var format: AVAudioFormat?
+            var inputNode: AVAudioInputNode?
+            try Self.tryObjC {
+                let input = engine.inputNode
+                inputNode = input
+                input.removeTap(onBus: 0)
+                engine.stop()
+                engine.reset()
+                format = input.outputFormat(forBus: 0)
+            }
+            guard let input = inputNode, let format,
+                  format.sampleRate > 0, format.channelCount > 0 else {
+                Self.dlog("原地恢复：格式无效 \(format?.sampleRate ?? 0)Hz，交给下一级重建")
+                return false
+            }
+            try installTap(on: input, nominalSampleRate: format.sampleRate)
+            try Self.tryObjC { engine.prepare() }
             try engine.start()
             Self.dlog("原地恢复完成 格式=\(format.sampleRate)Hz/\(format.channelCount)ch running=\(engine.isRunning)")
+            return engine.isRunning
         } catch {
-            Self.dlog("原地恢复 restart 失败: \(error)")
+            Self.dlog("原地恢复异常，交给下一级重建: \(error.localizedDescription)")
+            return false
         }
     }
 
@@ -430,18 +515,5 @@ final class CaptureCore {
             AudioObjectGetPropertyData(deviceID, &nameAddress, 0, nil, &nameSize, $0)
         }
         return status == noErr ? (name as String) : "未知"
-    }
-}
-
-/// 超时保护：超时抛 CancellationError，避免 finalize 卡死整个会话。
-public func withTimeout(seconds: TimeInterval, _ work: @escaping @Sendable () async throws -> Void) async throws {
-    try await withThrowingTaskGroup(of: Void.self) { group in
-        group.addTask { try await work() }
-        group.addTask {
-            try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-            throw CancellationError()
-        }
-        try await group.next()
-        group.cancelAll()
     }
 }

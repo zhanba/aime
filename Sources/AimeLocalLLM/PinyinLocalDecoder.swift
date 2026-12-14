@@ -54,6 +54,17 @@ public final class PinyinLocalDecoder {
     /// 调参集还 +1（滴滴油窗火热→弟弟又闯祸了）。0 = 关闭。
     public var neutralPrefixMaxSyllables = 6
 
+    /// 句末完整度惩罚权重（Hinge Boundary Rescoring）：自回归 LM 在末尾截断时会偏爱
+    /// 后面能接高频搭配但本身残缺的假前缀（如「付款条款要盖[章]」压过「付款条款要改」、
+    /// 「对其边界条件[进行…]」压过「对齐边界条件」）。对 Top-M 竞争候选额外计算句末出现
+    /// 句界标点/EOS 的对数概率，采用 hinge 截断 `min(0, endLogProb - threshold)`：
+    /// 本身通顺完整的句子惩罚严格为 0（杜绝同尾完整句被微弱噪声翻盘），只惩罚残缺假前缀。
+    public var boundaryWeight = 0.5
+    /// 句末完整度阈值（约对应 P(boundary) >= 37% 视为完整句，免惩罚）
+    public var boundaryThreshold = -1.0
+    /// Qwen3 词表中代表停顿/句末结束的 token ID：。 ， ？ ！ \n \n\n <|endoftext|> <|im_end|>
+    static let boundaryTokenIDs: [Int32] = [1773, 3837, 11319, 6313, 198, 271, 151643, 151645]
+
     public let model: PinyinTextModel
     let byFirst: [Character: [CJKToken]]
     let promptIds: [Int32]
@@ -114,6 +125,7 @@ public final class PinyinLocalDecoder {
             ("xian", "见"),  // 图穷匕见
             ("dan", "石"),   // 一石粮（14278，份额 1.6%）
             ("ju", "车"),    // 象棋车（60000，份额 4.5%）
+            ("hu", "和"),    // 麻将和牌（1396，份额 0.07%，防 jiaohu → 脚和/窖和 压过 交互）
         ]
         for entry in literaryReadings where syllableChars[entry.syllable]?[entry.char] != nil {
             rareReadings[entry.syllable, default: []].insert(entry.char)
@@ -214,9 +226,7 @@ public final class PinyinLocalDecoder {
         }
     }
 
-    static func lattices(for raw: String, fuzzyRuleIDs: Set<String>) -> [[Syllable]] {
-        let segments = PinyinSegmenter.segment(raw, enabledFuzzyRuleIDs: fuzzyRuleIDs)
-        guard segments.count == 1, case .pinyin(let syllables) = segments[0].kind else { return [] }
+    static func lattices(for syllables: [Syllable], fuzzyRuleIDs: Set<String>) -> [[Syllable]] {
         var result = [syllables]
         for variant in PinyinSegmenter.boundaryVariants(of: syllables, enabledFuzzyRuleIDs: fuzzyRuleIDs).prefix(2) {
             result.append(variant)
@@ -224,17 +234,67 @@ public final class PinyinLocalDecoder {
         return result
     }
 
+    static func lattices(for raw: String, fuzzyRuleIDs: Set<String>) -> [[Syllable]] {
+        let segments = PinyinSegmenter.segment(raw, enabledFuzzyRuleIDs: fuzzyRuleIDs)
+        guard segments.count == 1, case .pinyin(let syllables) = segments[0].kind else { return [] }
+        return lattices(for: syllables, fuzzyRuleIDs: fuzzyRuleIDs)
+    }
+
+    struct MatchedUserWord {
+        let start: Int
+        let word: String
+        let bonus: Double
+    }
+
+    /// 扫描当前音节序列命中的用户词（手动添加或高频学习词），用于豁免冷门读音惩罚与束末重排加分。
+    static func matchUserWords(in lattice: [Syllable], dictionary: UserDictionary?) -> [MatchedUserWord] {
+        guard let dictionary else { return [] }
+        let count = lattice.count
+        guard count >= 2 else { return [] }
+        var matches: [MatchedUserWord] = []
+        let maxLen = min(6, count)
+        for start in 0 ..< count {
+            var key = ""
+            for len in 1 ... min(maxLen, count - start) {
+                let syl = lattice[start + len - 1]
+                guard syl.source != .partial else { break }
+                key = key.isEmpty ? syl.text : key + " " + syl.text
+                guard dictionary.hasPinyinPrefix(key) else { break }
+                guard len >= 2 else { continue }
+                for entry in dictionary.pinyinMatches(key) where entry.word.count == len {
+                    let score = dictionary.score(of: entry.word)
+                    let isManual = dictionary.isManual(entry.word)
+                    guard isManual || score >= 2.0 else { continue }
+                    let bonus = isManual ? max(3.5, min(5.0, 1.5 * log(1 + score))) : min(3.0, 1.0 * log(1 + score))
+                    matches.append(MatchedUserWord(start: start, word: entry.word, bonus: bonus))
+                }
+            }
+        }
+        return matches
+    }
+
     /// 逐位置 {字: (log词频, 惩罚)}。hyps[0] 是正解读音（惩罚 0），其余备选 −fuzzyPenalty
     /// （对齐本地层"可信度乘进得分"——不罚的话"把门关上"会解成"蒙古鞍山"）。
-    func buildCharMaps(_ lattice: [Syllable]) -> [[Character: (prior: Double, penalty: Double)]]? {
+    func buildCharMaps(
+        _ lattice: [Syllable],
+        userWords: [MatchedUserWord] = []
+    ) -> [[Character: (prior: Double, penalty: Double)]]? {
+        var exemptRare: [Int: Set<Character>] = [:]
+        for match in userWords {
+            for (offset, ch) in match.word.enumerated() {
+                exemptRare[match.start + offset, default: []].insert(ch)
+            }
+        }
         var maps: [[Character: (prior: Double, penalty: Double)]] = []
-        for (inputSyllable, hyps) in zip(lattice, Self.hypotheses(lattice)) {
+        for (pos, (inputSyllable, hyps)) in zip(lattice, Self.hypotheses(lattice)).enumerated() {
             var merged: [Character: (prior: Double, penalty: Double)] = [:]
+            let exempt = exemptRare[pos] ?? []
             for (rank, syllable) in hyps.enumerated() {
                 let basePenalty = rank == 0 || inputSyllable.source == .partial ? 0.0 : -fuzzyPenalty
                 let rare = rareReadings[syllable] ?? []
                 for (char, logWeight) in syllableChars[syllable] ?? [:] {
-                    let penalty = basePenalty - (rare.contains(char) ? rareReadingPenalty : 0)
+                    let rarePen = (rare.contains(char) && !exempt.contains(char)) ? rareReadingPenalty : 0
+                    let penalty = basePenalty - rarePen
                     if let existing = merged[char],
                        existing.penalty > penalty || (existing.penalty == penalty && existing.prior >= logWeight) {
                         continue
@@ -254,36 +314,118 @@ public final class PinyinLocalDecoder {
         var text: String
         var pos: Int
         var score: Double
+        var tokens: [Int32]
     }
 
     /// 首选整句（= convertTopK 的第一条）。无合法路径返回 nil。
     public func convert(
-        raw: String, fuzzyRuleIDs: Set<String>, context: String? = nil
+        raw: String, fuzzyRuleIDs: Set<String>, context: String? = nil,
+        userDictionary: UserDictionary? = nil
     ) -> (sentence: String, avgScore: Double)? {
-        convertTopK(raw: raw, fuzzyRuleIDs: fuzzyRuleIDs, context: context).first
+        convertTopK(raw: raw, fuzzyRuleIDs: fuzzyRuleIDs, context: context, userDictionary: userDictionary).first
     }
 
     /// 多条格子（主切分+边界变体）各解一次，按整句 log 概率（sum）择优——不是逐字均分。
-    /// 均分会让"拆更碎但每字更顺"的路径不当胜出（xuanzhong→徐安忠：3 音人名 avg 压过
-    /// 2 音「选中」）。整句 sum 下每多一个音节要多付一项负 log-prob，切分先验从 LM 自然
-    /// 掉出：常用整音节不会被劈开，而真词更多的拆分（shanchuan→删除按钮）靠词凝聚力仍能
-    /// 赢回该多付的那一项。context = 光标前文（注入为前缀，不进输出）。
-    /// 跨格子合并后按 sum 降序返回前 limit 条（同句取各格子最高分）；无合法路径返回空。
+    /// 支持单段纯拼音与多段中英/数字混输（literal 原样保留并注入后续拼音段的条件上下文）。
     public func convertTopK(
-        raw: String, fuzzyRuleIDs: Set<String>, context: String? = nil, limit: Int = 1
+        raw: String, fuzzyRuleIDs: Set<String>, context: String? = nil, limit: Int = 1,
+        userDictionary: UserDictionary? = nil,
+        isCancelled: () -> Bool = { false }
     ) -> [(sentence: String, avgScore: Double)] {
-        let lattices = Self.lattices(for: raw, fuzzyRuleIDs: fuzzyRuleIDs)
-        guard let primary = lattices.first else { return [] }
-        // 上下文含表外字符（全角标点等）会被跳过；只剩表外字符时编码为空＝无上下文
+        convertTopKScored(
+            raw: raw, fuzzyRuleIDs: fuzzyRuleIDs, context: context, limit: limit,
+            userDictionary: userDictionary, isCancelled: isCancelled
+        ).map { (sentence: $0.sentence, avgScore: $0.avgScore) }
+    }
+
+    /// 同 convertTopK，附带整句总分 total（用于计算 Top-1 与 Top-2 置信度分差 margin）。
+    public func convertTopKScored(
+        raw: String, fuzzyRuleIDs: Set<String>, context: String? = nil, limit: Int = 1,
+        userDictionary: UserDictionary? = nil,
+        isCancelled: () -> Bool = { false }
+    ) -> [(sentence: String, avgScore: Double, total: Double)] {
+        guard !isCancelled() else { return [] }
+        let segments = PinyinSegmenter.segment(raw, enabledFuzzyRuleIDs: fuzzyRuleIDs)
+        guard !segments.isEmpty else { return [] }
+        if segments.count == 1 {
+            guard case .pinyin(let syllables) = segments[0].kind else { return [] }
+            return decodeSyllables(
+                syllables, fuzzyRuleIDs: fuzzyRuleIDs, context: context, limit: limit,
+                allowBoundaryRescore: true, userDictionary: userDictionary, isCancelled: isCancelled
+            )
+        }
+        guard segments.contains(where: { if case .pinyin = $0.kind { return true }; return false }) else {
+            return []
+        }
+        return convertMixed(
+            segments: segments, fuzzyRuleIDs: fuzzyRuleIDs, context: context,
+            limit: limit, userDictionary: userDictionary, isCancelled: isCancelled
+        )
+    }
+
+    private func convertMixed(
+        segments: [PinyinSegment], fuzzyRuleIDs: Set<String>, context: String?,
+        limit: Int, userDictionary: UserDictionary?, isCancelled: () -> Bool
+    ) -> [(sentence: String, avgScore: Double, total: Double)] {
+        let keep = max(limit, 2)
+        var beams: [(text: String, total: Double, pinyinChars: Int)] = [("", 0.0, 0)]
+        let baseContext = context ?? ""
+
+        for (segIndex, segment) in segments.enumerated() {
+            guard !isCancelled() else { return [] }
+            switch segment.kind {
+            case .literal(let literal):
+                beams = beams.map { ($0.text + literal, $0.total, $0.pinyinChars) }
+            case .pinyin(let syllables):
+                let isLast = segIndex == segments.count - 1
+                let segContext = baseContext + (beams.first?.text ?? "")
+                let decoded = decodeSyllables(
+                    syllables, fuzzyRuleIDs: fuzzyRuleIDs,
+                    context: segContext.isEmpty ? nil : segContext,
+                    limit: keep, allowBoundaryRescore: isLast,
+                    userDictionary: userDictionary, isCancelled: isCancelled
+                )
+                guard !decoded.isEmpty else { return [] }
+                var nextMap: [String: (total: Double, pinyinChars: Int)] = [:]
+                for prefix in beams {
+                    for seg in decoded {
+                        let combined = prefix.text + seg.sentence
+                        let total = prefix.total + seg.total
+                        let chars = prefix.pinyinChars + seg.sentence.count
+                        if let existing = nextMap[combined], existing.total >= total { continue }
+                        nextMap[combined] = (total, chars)
+                    }
+                }
+                beams = nextMap
+                    .sorted { $0.value.total != $1.value.total ? $0.value.total > $1.value.total : $0.key < $1.key }
+                    .prefix(keep)
+                    .map { ($0.key, $0.value.total, $0.value.pinyinChars) }
+            }
+        }
+        return beams.prefix(limit).map {
+            (sentence: $0.text, avgScore: $0.total / Double(max($0.pinyinChars, 1)), total: $0.total)
+        }
+    }
+
+    private func decodeSyllables(
+        _ syllables: [Syllable], fuzzyRuleIDs: Set<String>, context: String?,
+        limit: Int, allowBoundaryRescore: Bool, userDictionary: UserDictionary?,
+        isCancelled: () -> Bool
+    ) -> [(sentence: String, avgScore: Double, total: Double)] {
+        var lattices: [(syllables: [Syllable], extraPenalty: Double)] =
+            Self.lattices(for: syllables, fuzzyRuleIDs: fuzzyRuleIDs).map { ($0, 0.0) }
+        for variant in PinyinSegmenter.crossBoundaryTranspositionVariants(of: syllables, enabledFuzzyRuleIDs: fuzzyRuleIDs) {
+            // 跨边界换位变体附加惩罚，避免压过正常合法拼音，只在正确短语语言模型得分显著领先时胜出
+            lattices.append((variant, -fuzzyPenalty * 1.5))
+        }
+        guard let primary = lattices.first?.syllables else { return [] }
+        let hasTrailingPartial = syllables.last?.source == .partial
         let contextTokens = context.map { Self.encodeContext($0, byFirst: byFirst) } ?? []
-        // Token healing：末词元退回解码格子作固定前缀。BPE 合并词元会抽空跨界单字的
-        // 概率——「提交」是整词元，语料里「提」词元后几乎不单跟「交」词元，上下文
-        // 「…提」+ jiao 解成「脚」。退回「提」让「提交」参与打分即按正确分词计概率。
-        // 末词元含 ASCII（英文/数字结尾的前文）时不 heal：ASCII 字符不在拼音格子
-        // 字集里，退回去只会造出无解的固定位，整个前文原样进 prefill 即可。
         let healedChars: [Character]
         let prefixTokens: [CJKToken]
-        if let last = contextTokens.last, last.chars.allSatisfy({ !$0.isASCII }) {
+        if let last = contextTokens.last, last.chars.allSatisfy({
+            !$0.isASCII && !$0.isPunctuation && !$0.isWhitespace && !$0.isNewline
+        }) {
             healedChars = last.chars
             prefixTokens = Array(contextTokens.dropLast())
         } else {
@@ -301,25 +443,111 @@ public final class PinyinLocalDecoder {
         }
         let healedMaps: [[Character: (prior: Double, penalty: Double)]] =
             healedChars.map { [$0: (prior: 0.0, penalty: 0.0)] }
-        var merged: [String: (avgScore: Double, total: Double)] = [:]
-        for lattice in lattices {
-            guard let maps = buildCharMaps(lattice) else { continue }
+        // 仅对 ≥5 音节的整句做句末完整度惩罚：短词（1-4 字）常作为词组而非独立完整句，零额外延迟且零误伤。
+        let useBoundary = allowBoundaryRescore && boundaryWeight > 0 && !hasTrailingPartial && primary.count >= 5
+        let candidateCap = useBoundary ? max(limit, 8) : max(limit, 4)
+
+        var merged: [String: (avgScore: Double, total: Double, tokens: [Int32])] = [:]
+        for (lattice, extraPenalty) in lattices {
+            guard !isCancelled() else { return [] }
+            let userWords = Self.matchUserWords(in: lattice, dictionary: userDictionary)
+            guard let maps = buildCharMaps(lattice, userWords: userWords) else { continue }
             for result in decode(
                 charMaps: healedMaps + maps, healedCount: healedChars.count,
-                limit: limit, start: start) {
+                limit: candidateCap, start: start,
+                earlyExitMargin: useBoundary ? boundaryWeight * 4.0 : 0.0,
+                isCancelled: isCancelled) {
+                let userBonus = Self.userWordBonus(for: result.sentence, matches: userWords)
+                let adjustedTotal = result.total + userBonus + extraPenalty
                 if dumpLatticesFlag {
                     FileHandle.standardError.write(Data(
-                        "  格子[\(maps.count)音]→\(result.sentence)  sum=\(String(format: "%.3f", result.total)) avg=\(String(format: "%.3f", result.avgScore))\n".utf8))
+                        "  格子[\(maps.count)音]→\(result.sentence)  sum=\(String(format: "%.3f", adjustedTotal)) avg=\(String(format: "%.3f", result.avgScore))\n".utf8))
                 }
-                if let existing = merged[result.sentence], existing.total >= result.total { continue }
-                merged[result.sentence] = (result.avgScore, result.total)
+                if let existing = merged[result.sentence], existing.total >= adjustedTotal { continue }
+                merged[result.sentence] = (result.avgScore, adjustedTotal, result.tokens)
             }
         }
-        // 同分按文本排序，保证多次运行与不同格子顺序下结果稳定
-        return merged
-            .sorted { $0.value.total != $1.value.total ? $0.value.total > $1.value.total : $0.key < $1.key }
-            .prefix(limit)
-            .map { (sentence: $0.key, avgScore: $0.value.avgScore) }
+        guard !merged.isEmpty else { return [] }
+
+        var ranked = merged.map { (sentence: $0.key, avgScore: $0.value.avgScore, total: $0.value.total, tokens: $0.value.tokens) }
+            .sorted { $0.total != $1.total ? $0.total > $1.total : $0.sentence < $1.sentence }
+
+        if useBoundary, ranked.count >= 2, !isCancelled() {
+            let topScore = ranked[0].total
+            let margin = boundaryWeight * 6.0 + 1.5
+            let contenderCount = min(ranked.count, 8)
+            var contenders = Array(ranked.prefix(contenderCount)).filter { topScore - $0.total <= margin }
+            if contenders.count >= 2 {
+                let endScores = boundaryLogProbs(for: contenders.map(\.tokens), startCache: start.cache)
+                for i in contenders.indices {
+                    let hinge = min(0.0, endScores[i] - boundaryThreshold)
+                    contenders[i].total += boundaryWeight * hinge
+                }
+                let updated = Dictionary(uniqueKeysWithValues: contenders.map { ($0.sentence, $0.total) })
+                for i in ranked.indices {
+                    if let newTotal = updated[ranked[i].sentence] {
+                        ranked[i].total = newTotal
+                    }
+                }
+                ranked.sort { $0.total != $1.total ? $0.total > $1.total : $0.sentence < $1.sentence }
+            }
+        }
+
+        return ranked.prefix(limit).map { (sentence: $0.sentence, avgScore: $0.avgScore, total: $0.total) }
+    }
+
+    private static func userWordBonus(for sentence: String, matches: [MatchedUserWord]) -> Double {
+        guard !matches.isEmpty else { return 0 }
+        let chars = Array(sentence)
+        var bestAt: [Int: (len: Int, bonus: Double)] = [:]
+        for m in matches {
+            let wordChars = Array(m.word)
+            guard m.start + wordChars.count <= chars.count else { continue }
+            if zip(chars[m.start ..< m.start + wordChars.count], wordChars).allSatisfy(==) {
+                if let existing = bestAt[m.start], existing.bonus >= m.bonus { continue }
+                bestAt[m.start] = (wordChars.count, m.bonus)
+            }
+        }
+        var total = 0.0
+        var cursor = 0
+        for start in bestAt.keys.sorted() where start >= cursor {
+            let item = bestAt[start]!
+            total += item.bonus
+            cursor = start + item.len
+        }
+        return total
+    }
+
+    /// 批量计算若干候选句结尾紧接句界标点/EOS 的 log P(boundary | start, tokens)。
+    private func boundaryLogProbs(for tokenLists: [[Int32]], startCache: [(MLXArray, MLXArray)]) -> [Double] {
+        var results = [Double](repeating: 0.0, count: tokenLists.count)
+        var byLength: [Int: [Int]] = [:]
+        for (idx, toks) in tokenLists.enumerated() where !toks.isEmpty {
+            byLength[toks.count, default: []].append(idx)
+        }
+        let bCols = MLXArray(Self.boundaryTokenIDs)
+        for (length, indices) in byLength {
+            let batch = indices.count
+            let flat = indices.flatMap { tokenLists[$0] }
+            let input = MLXArray(flat).reshaped([batch, length])
+            let groupCache: [(MLXArray, MLXArray)]
+            if batch == 1 {
+                groupCache = startCache
+            } else {
+                let zeros = MLXArray([Int32](repeating: 0, count: batch))
+                groupCache = startCache.map { (take($0.0, zeros, axis: 0), take($0.1, zeros, axis: 0)) }
+            }
+            let (hidden, _) = model(inputIds: input, cache: groupCache)
+            let lastLogits = lmHead(hidden[0..., length - 1, 0...]).asType(.float32)
+            let lseAll = logSumExp(lastLogits, axis: -1)
+            let boundaryLogits = take(lastLogits, bCols, axis: -1)
+            let lseBoundary = logSumExp(boundaryLogits, axis: -1)
+            let probs = (lseBoundary - lseAll).asArray(Float.self)
+            for (row, idx) in indices.enumerated() {
+                results[idx] = Double(probs[row])
+            }
+        }
+        return results
     }
 
     /// healedCount = charMaps 头部属于上下文末词元的固定位数：进打分、不进输出。
@@ -328,11 +556,14 @@ public final class PinyinLocalDecoder {
         charMaps: [[Character: (prior: Double, penalty: Double)]],
         healedCount: Int = 0,
         limit: Int = 1,
-        start: (cache: [(MLXArray, MLXArray)], logits: MLXArray)
-    ) -> [(sentence: String, avgScore: Double, total: Double)] {
+        start: (cache: [(MLXArray, MLXArray)], logits: MLXArray),
+        earlyExitMargin: Double = 0.0,
+        isCancelled: () -> Bool = { false }
+    ) -> [(sentence: String, avgScore: Double, total: Double, tokens: [Int32])] {
         let n = charMaps.count
         var allowed: [[(token: CJKToken, prior: Double, penalty: Double)]] = []
         for pos in 0 ..< n {
+            guard !isCancelled() else { return [] }
             var list: [(CJKToken, Double, Double)] = []
             for first in charMaps[pos].keys {
                 for token in byFirst[first] ?? [] {
@@ -354,12 +585,15 @@ public final class PinyinLocalDecoder {
             allowed.append(list)
         }
 
-        var paths = [Path(text: "", pos: 0, score: 0)]
+        var paths = [Path(text: "", pos: 0, score: 0, tokens: [])]
         var cache = start.cache
         var logits = start.logits
-        var finished: [Path] = []
+        var finishedBest: [String: Path] = [:]
+        // 跨步同文本去重：相同汉字串的不同 BPE 切分只保留最高分路径，释放 beam 坑位。
+        var bestSeen: [String: Double] = [:]
 
         while !paths.isEmpty {
+            guard !isCancelled() else { return [] }
             let logits32 = logits.asType(.float32)
             let lse = logSumExp(logits32, axis: -1)  // [B]
 
@@ -387,22 +621,27 @@ public final class PinyinLocalDecoder {
                     parent.score + Double(logProbs[i]) + m.bonus
                 ))
             }
-            // 剪枝：按每字均分比较不同进度的路径。这口径对多字词元偏心（一个词元吃两格，
-            // 分母翻倍：「单调」原始分 −17.46 除以 2 得 −8.73，反超原始分 −12.67 的单字
-            // 「山」）。2026-07-26 试过换成 score+(n−pos)·λ 的常数未来代价折算：开发集
-            // beam16 86.6→87.8(λ=−6)，但 beam32 下与均分逐字相同（同为 216/238）——收益
-            // 被 beam 宽度完全吸收，不值一个新旋钮，故保留均分。
             expansions.sort { $0.score / Double(max($0.pos, 1)) > $1.score / Double(max($1.pos, 1)) }
 
             var nextPaths: [Path] = []
             var parents: [Int32] = []
             var nextTokens: [Int32] = []
+            var seenThisStep: Set<String> = []
             for expansion in expansions {
-                let text = paths[expansion.parent].text + String(expansion.token.chars)
+                let parent = paths[expansion.parent]
+                let text = parent.text + String(expansion.token.chars)
                 if expansion.pos == n {
-                    finished.append(Path(text: text, pos: n, score: expansion.score))
+                    if let existing = finishedBest[text], existing.score >= expansion.score { continue }
+                    var tokens = parent.tokens
+                    tokens.append(expansion.token.id)
+                    finishedBest[text] = Path(text: text, pos: n, score: expansion.score, tokens: tokens)
                 } else if nextPaths.count < beamWidth {
-                    nextPaths.append(Path(text: text, pos: expansion.pos, score: expansion.score))
+                    if let prev = bestSeen[text], prev >= expansion.score { continue }
+                    guard seenThisStep.insert(text).inserted else { continue }
+                    bestSeen[text] = expansion.score
+                    var tokens = parent.tokens
+                    tokens.append(expansion.token.id)
+                    nextPaths.append(Path(text: text, pos: expansion.pos, score: expansion.score, tokens: tokens))
                     parents.append(Int32(expansion.parent))
                     nextTokens.append(expansion.token.id)
                 }
@@ -412,21 +651,11 @@ public final class PinyinLocalDecoder {
                     "\($0.text)(pos\($0.pos) avg\(String(format: "%.2f", $0.score / Double(max($0.pos, 1)))))"
                 }.joined(separator: " ")
                 FileHandle.standardError.write(Data(
-                    "    beam[\(n)音] 扩展\(expansions.count) 完成\(finished.count) 存活\(nextPaths.count): \(survivors)\n".utf8))
+                    "    beam[\(n)音] 扩展\(expansions.count) 完成\(finishedBest.count) 存活\(nextPaths.count): \(survivors)\n".utf8))
             }
             if nextPaths.isEmpty { break }
-            // 提前退出（可证安全）：路径分是负对数概率加上 ≤0 的惩罚，只会越扩越小，
-            // 故存活路径的当前分就是它最终分的**上界**。上界都追不上已完成的第 limit
-            // 名时，再跑下去不可能改变输出，直接停。
-            // 旧实现是 finished.count >= beamWidth——按"完成条数"截断，不看分。多字词元
-            // 让路径推进速度不齐（「历来」是单个词元，比两个词元的「你来」快一格），跑得
-            // 快的那批先攒够 beamWidth 条完成路径就把整个 beam 掐死，连带分更高、只差一步
-            // 的路径一起陪葬：nilaigaixia 里 你来改(avg−8.53) 还活着，历来该(avg−9.65) 已
-            // 完成 115 条触发退出，结果前 25 名清一色「历来」。这是系统性偏袒长词元的
-            // 搜索错误，不是模型偏好——加大 beam 到 128 也救不回来。
-            // priorWeight > 0 时 bonus 可能为正，上界不再成立，那种配置下不做提前退出。
-            if priorWeight <= 0, finished.count >= limit {
-                let cutoff = finished.map(\.score).sorted(by: >)[limit - 1]
+            if priorWeight <= 0, finishedBest.count >= limit {
+                let cutoff = finishedBest.values.map(\.score).sorted(by: >)[limit - 1] - earlyExitMargin
                 if nextPaths.allSatisfy({ $0.score <= cutoff }) { break }
             }
 
@@ -440,11 +669,11 @@ public final class PinyinLocalDecoder {
         }
 
         let outputCount = n - healedCount
-        return finished
+        return finishedBest.values
             .sorted { $0.score != $1.score ? $0.score > $1.score : $0.text < $1.text }
             .prefix(limit)
             .map { (String($0.text.dropFirst(healedCount)),
-                    $0.score / Double(max(outputCount, 1)), $0.score) }
+                    $0.score / Double(max(outputCount, 1)), $0.score, $0.tokens) }
     }
 
     // MARK: - 默认资源路径

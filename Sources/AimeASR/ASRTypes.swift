@@ -23,9 +23,17 @@ public protocol ASRSession: AnyObject {
     /// 参见 AudioRecorder.onCaptureReady。
     var onCaptureReady: (@MainActor (Bool) -> Void)? { get set }
     func start(config: ASRSessionConfig) async throws
+    /// 会话启动后异步补充上下文与热词（不阻塞麦克风启动）。
+    func updateContext(contextHint: String?, hotwords: [String]?)
     /// 结束输入并等待定稿。
     func finish() async throws -> ASRResult
+    /// May run concurrently with start/finish. Stop capture before awaiting cleanup;
+    /// cancellation is terminal, so late startup must never reacquire the microphone.
     func cancel() async
+}
+
+public extension ASRSession {
+    func updateContext(contextHint: String?, hotwords: [String]?) {}
 }
 
 /// 后端注册表：按需创建并缓存（模型常驻在 backend 内），线程安全。

@@ -51,6 +51,12 @@ final class LexiconTests: XCTestCase {
         XCTAssertEqual(dropped, 1) // "bad syl" 非法音节被过滤
     }
 
+    func testPersistentTermsUseStrongerEvidenceThanSessionHints() {
+        let text = "请 review 这个 API，调用 getValue，再用 iOS 打开 DeepSeek。"
+        XCTAssertEqual(Set(TermExtractor.learnableNames(in: text)), ["iOS", "DeepSeek"])
+        XCTAssertTrue(TermExtractor.learnableNames(in: "https://example.com/DeepSeek").isEmpty)
+    }
+
     func testAbbrMatches() throws {
         let lexicon = try XCTUnwrap(Lexicon(url: lexiconURL))
         XCTAssertFalse(lexicon.isLegacyFormat)
@@ -222,5 +228,96 @@ final class LexiconTests: XCTestCase {
         dictionary.record("女儿", source: "manual")
         XCTAssertTrue(dictionary.pinyinMatches("yin hang").contains { $0.word == "银行" })
         XCTAssertTrue(dictionary.pinyinMatches("nv er").contains { $0.word == "女儿" })
+    }
+
+    /// 热词自动挑专有词：高频常用词（你好/今天/的）与可拆成已知词的短语不入选。
+    func testHotwordsSkipCommonWordsAndPhrases() throws {
+        let lexicon = try XCTUnwrap(Lexicon(url: lexiconURL))
+        let dictionary = UserDictionary(fileURL: lexiconURL.deletingLastPathComponent().appendingPathComponent("hot.json"))
+        dictionary.record("你好", source: "pinyin", weight: 50)        // 基础词库常用词
+        dictionary.record("今天开会", source: "pinyin", weight: 40)    // 可拆成 今天+开会 的短语
+        dictionary.record("你看下", source: "pinyin", weight: 30)      // 含虚字
+        dictionary.record("the", source: "pinyin", weight: 30)        // 英文虚词
+        dictionary.record("agent", source: "pinyin", weight: 20)      // 中英混说术语
+        dictionary.record("嘉信", source: "pinyin", weight: 5)         // 未登录且拆不出词
+        dictionary.record("牛安", source: "pinyin", weight: 1)         // 未登录但只用过一次
+        dictionary.record("张一鸣", source: "term")                   // NER 名字
+        dictionary.record("块存储", source: "manual")                 // 手动词
+        let hot = dictionary.hotwords(10, lexicon: lexicon)
+        XCTAssertEqual(hot, ["块存储", "张一鸣", "嘉信"])
+        // NER 再次命中时升级来源，手动词保持手动
+        dictionary.record([.init("你好", source: "term"), .init("块存储", source: "term")], source: "pinyin")
+        let sources = Dictionary(uniqueKeysWithValues: dictionary.allEntries.map { ($0.text, $0.source) })
+        XCTAssertEqual(sources["你好"], "term")
+        XCTAssertEqual(sources["块存储"], "manual")
+    }
+
+    func testHotwordsPreferConfirmedNamesOverFrequentTyping() throws {
+        let lexicon = try XCTUnwrap(Lexicon(url: lexiconURL))
+        let url = lexiconURL.deletingLastPathComponent().appendingPathComponent("voice-terms.json")
+        let dictionary = UserDictionary(fileURL: url)
+        dictionary.record([
+            .init("的", weight: 500), .init("今天", pinyinKey: "jin tian", weight: 200),
+            .init("方案", pinyinKey: "fan gan", weight: 90), // 历史注音与基础词库不同
+            .init("一个", weight: 100), .init("background", weight: 80), .init("review", weight: 60),
+            .init("PR", weight: 40), .init("UI", weight: 30), .init("DeepSeek", weight: 3),
+            .init("DEEPSEEK", weight: 2), .init("张一鸣", source: "term"), .init("沈砚")
+        ], source: "pinyin")
+        dictionary.record("沈砚", source: "manual")
+        dictionary.record("沈砚", source: "voice")
+        let restored = UserDictionary(fileURL: url)
+        XCTAssertTrue(restored.isManual("沈砚"))
+        XCTAssertEqual(restored.hotwords(2, lexicon: lexicon), ["沈砚", "张一鸣"])
+        XCTAssertEqual(restored.hotwords(16, lexicon: lexicon), ["沈砚", "张一鸣", "DeepSeek", "PR", "UI"])
+        XCTAssertEqual(restored.topEntries(1), ["的"])
+    }
+
+    func testTermExtractorFindsLatinTermsAndNames() {
+        let zh = TermExtractor.terms(in: "我和张一鸣聊了 agent 和 Qwen3-ASR 的接入，ok 详见 https://example.com/foo")
+        XCTAssertTrue(zh.contains("agent"))
+        XCTAssertTrue(zh.contains("Qwen3-ASR"))
+        XCTAssertTrue(zh.contains("张一鸣"))
+        XCTAssertFalse(zh.contains("ok"))
+        XCTAssertFalse(zh.contains { $0.contains("example") })
+        // 纯英文文本只认形态明显的术语
+        let en = TermExtractor.terms(in: "please review the SwiftUI layout on iOS today", includeNames: false)
+        XCTAssertEqual(Set(en), ["SwiftUI", "iOS"])
+        XCTAssertEqual(TermExtractor.merge([["API", "agent"], ["api", "PR"]], limit: 3), ["API", "agent", "PR"])
+    }
+
+    func testMultiSyllableContextGramDoesNotTearApartIntactWord() throws {
+        let dir = lexiconURL.deletingLastPathComponent()
+        let lexURL = dir.appendingPathComponent("ctx-lex.bin")
+        let gramURL = dir.appendingPathComponent("ctx-gram.bin")
+        let rime = """
+        ...
+        与\tyu\t10000
+        烂\tlan\t5000
+        预览\tyu lan\t8000
+        交\tjiao\t500
+        叫\tjiao\t5000
+        """
+        let rimeURL = dir.appendingPathComponent("ctx.dict.yaml")
+        try rime.write(to: rimeURL, atomically: true, encoding: .utf8)
+        _ = try Lexicon.compile(rimeDicts: [rimeURL], to: lexURL)
+        // 「一些与」强搭配（log 频 22.0）不应拆碎 2 音节整词「预览」；单音节「提交」仍应把「交」顶过「叫」
+        try GramModel.compile(entries: [("一些与", 220_000), ("提交", 200_000)], to: gramURL)
+
+        let engine = PinyinEngine(lexiconURL: lexURL, gramURL: gramURL)
+        XCTAssertEqual(engine.analyze("yulan", fuzzyRuleIDs: [], context: "能给出一些").localSentence, "预览")
+        XCTAssertEqual(engine.analyze("jiao", fuzzyRuleIDs: [], context: "提").localSentence, "交")
+    }
+
+    func testUserDictionaryUnlearnRevertsSelectedButKeepsManual() {
+        let url = lexiconURL.deletingLastPathComponent().appendingPathComponent("unlearn.json")
+        let dictionary = UserDictionary(fileURL: url)
+        dictionary.record("与烂", source: "selected", pinyinKey: "yu lan", weight: 2)
+        dictionary.record("自造词", source: "manual", pinyinKey: "zi zao ci", weight: 1)
+        XCTAssertGreaterThan(dictionary.score(of: "与烂"), 0)
+
+        dictionary.unlearn([("与烂", 2), ("自造词", 2)])
+        XCTAssertEqual(dictionary.score(of: "与烂"), 0)
+        XCTAssertTrue(dictionary.pinyinMatches("yu lan").isEmpty)
+        XCTAssertTrue(dictionary.isManual("自造词"))
     }
 }

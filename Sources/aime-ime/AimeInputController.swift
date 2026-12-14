@@ -5,16 +5,23 @@ import InputMethodKit
 /// IMK 仅负责宿主适配；可测试的输入状态机位于 AimeIME。
 @objc(AimeInputController)
 class AimeInputController: IMKInputController {
-    private lazy var session = InputSession(client: { [weak self] in
+    @MainActor private lazy var session = InputSession(client: { [weak self] in
         guard let input = self?.client() else { return nil }
         return IMKClientAdapter(input)
     })
 
-    override func activateServer(_ sender: Any!) { session.activateServer(sender) }
-    override func deactivateServer(_ sender: Any!) { session.deactivateServer(sender) }
-    override func recognizedEvents(_ sender: Any!) -> Int { session.recognizedEvents(sender) }
+    /// IMK's Objective-C callbacks have no actor annotation. Marshal at the boundary.
+    private func onMain<T>(_ body: @MainActor () -> T) -> T {
+        if Thread.isMainThread { return MainActor.assumeIsolated { body() } }
+        return DispatchQueue.main.sync { MainActor.assumeIsolated { body() } }
+    }
+
+    override func activateServer(_ sender: Any!) { onMain { session.activateServer(sender) } }
+    override func deactivateServer(_ sender: Any!) { onMain { session.deactivateServer(sender) } }
+    override func commitComposition(_ sender: Any!) { onMain { session.commitComposition(sender) } }
+    override func recognizedEvents(_ sender: Any!) -> Int { onMain { session.recognizedEvents(sender) } }
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
-        session.handle(event, client: sender)
+        onMain { session.handle(event, client: sender) }
     }
 }
 
@@ -26,6 +33,12 @@ private final class IMKClientAdapter: InputClient {
     }
     func setMarkedText(_ text: Any, selectionRange: NSRange, replacementRange: NSRange) {
         input.setMarkedText(text, selectionRange: selectionRange, replacementRange: replacementRange)
+    }
+    func markedRange() -> NSRange? {
+        let range = input.markedRange()
+        // IMK uses {NSNotFound, NSNotFound} when document access is unsupported.
+        guard range.length != NSNotFound else { return nil }
+        return range
     }
     func selectedRange() -> NSRange { input.selectedRange() }
     func attributedSubstring(from range: NSRange) -> NSAttributedString? { input.attributedSubstring(from: range) }

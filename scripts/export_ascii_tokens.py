@@ -22,6 +22,10 @@ import sys
 
 ID_CUTOFF = 50000
 ASCII_RE = re.compile(r"^[\x20-\x7E]+$")
+# 上下文标点与换行（用于保留半句续打的句界信息，如「被封了，」「可看\n」「可以；」）。
+# 解码约束只从拼音格子的 CJK 单字查表，这些词元永远不会进入输出候选。
+CONTEXT_PUNCT_CHARS = set("\n\r\t，。？！；：、（）《》“”‘’—…·【】「」『』～")
+CONTEXT_PUNCT_RE = re.compile(r"^[\n\r\t，。？！；：、（）《》“”‘’—…·【】「」『』～]+$")
 
 
 def bytes_to_unicode():
@@ -37,7 +41,7 @@ def bytes_to_unicode():
     return {chr(c): b for c, b in zip(cs, bs)}
 
 
-def ascii_tokens(tokenizer_path):
+def extra_context_tokens(tokenizer_path):
     vocab = json.load(open(tokenizer_path))["model"]["vocab"]
     u2b = bytes_to_unicode()
     out = {}
@@ -46,10 +50,12 @@ def ascii_tokens(tokenizer_path):
             raw = bytes(u2b[ch] for ch in surface).decode("utf-8")
         except (KeyError, UnicodeDecodeError):
             continue
-        if not ASCII_RE.match(raw):
-            continue
-        if token_id < ID_CUTOFF or len(raw) == 1:
-            out[str(token_id)] = raw
+        if ASCII_RE.match(raw):
+            if token_id < ID_CUTOFF or len(raw) == 1:
+                out[str(token_id)] = raw
+        elif CONTEXT_PUNCT_RE.match(raw):
+            if len(raw) == 1 or token_id < ID_CUTOFF:
+                out[str(token_id)] = raw
     return out
 
 
@@ -57,19 +63,20 @@ def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     tokenizer_path, targets = sys.argv[1], sys.argv[2:]
-    additions = ascii_tokens(tokenizer_path)
-    print(f"ASCII 词元 {len(additions)} 条（id<{ID_CUTOFF} + 单字符兜底）")
+    additions = extra_context_tokens(tokenizer_path)
+    print(f"上下文补充词元 {len(additions)} 条（ASCII + 中文标点/换行）")
     for target in targets:
         table = json.load(open(target))
         before = len(table["tokens"])
-        # 先清掉旧的 ASCII 词元再并入，改 ID_CUTOFF 重跑时不留残留
+        # 先清掉旧的 ASCII / 标点词元再并入，改配置重跑时不留残留
         table["tokens"] = {
-            i: s for i, s in table["tokens"].items() if not ASCII_RE.match(s)
+            i: s for i, s in table["tokens"].items()
+            if not ASCII_RE.match(s) and not CONTEXT_PUNCT_RE.match(s)
         }
         cjk = len(table["tokens"])
         table["tokens"].update(additions)
         json.dump(table, open(target, "w"), ensure_ascii=False, separators=(",", ":"))
-        print(f"{target}: CJK {cjk} + ASCII {len(additions)} = {len(table['tokens'])}（原 {before}）")
+        print(f"{target}: CJK {cjk} + 补充 {len(additions)} = {len(table['tokens'])}（原 {before}）")
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ var context: String?
 var language: String? = "zh"
 var suiteDir: String?
 var useVAD = false
+var streamSimClips = 0
 
 var args = Array(CommandLine.arguments.dropFirst())
 while !args.isEmpty {
@@ -31,6 +32,7 @@ while !args.isEmpty {
     case "--auto-language": language = nil
     case "--suite": suiteDir = args.removeFirst()
     case "--vad": useVAD = true
+    case "--stream-sim": streamSimClips = Int(args.removeFirst()) ?? 6
     default: files.append(arg)
     }
 }
@@ -222,6 +224,92 @@ struct SpeechAnalyzerBench: BenchBackend {
 }
 
 // MARK: - 执行
+
+if streamSimClips > 0, let suiteDir {
+    // 拼接测试集前 N 句模拟长语音（25s / 60s），按每 1.5s 触发一次预览 + 最终定稿，
+    // 直接对比「原始全量重算」vs「8s 块缓存 + Prefix Rollback」的预览总耗时、定稿耗时与 CER。
+    let dir = URL(fileURLWithPath: suiteDir)
+    let tsv = try String(contentsOf: dir.appendingPathComponent("testset.tsv"), encoding: .utf8)
+    var allSamples: [Float] = []
+    var refs: [String] = []
+    let pause = [Float](repeating: 0, count: 4800) // 0.3s 句间停顿
+    for line in tsv.split(separator: "\n") {
+        let parts = line.split(separator: "\t", maxSplits: 1)
+        guard parts.count == 2, refs.count < streamSimClips else { continue }
+        let wav = dir.appendingPathComponent("audio/\(parts[0]).wav")
+        let s = try AudioFileLoader.load(url: wav, targetSampleRate: 16000)
+        if !allSamples.isEmpty { allSamples.append(contentsOf: pause) }
+        allSamples.append(contentsOf: s)
+        refs.append(String(parts[1]))
+    }
+    let fullRef = refs.joined(separator: "，")
+    let totalSec = Double(allSamples.count) / 16000.0
+    let cacheDir = ModelStore.modelDir(for: backendArg)
+    let model = try await Qwen3ASRModel.fromPretrained(
+        modelId: backendArg, cacheDir: cacheDir, offlineMode: ModelStore.hasWeights(for: backendArg)
+    )
+    let tok = Qwen3Tokenizer()
+    try tok.load(from: cacheDir.appendingPathComponent("vocab.json"))
+    // 预热
+    _ = model.transcribe(audio: [Float](repeating: 0, count: 4800), sampleRate: 16000, language: language, maxTokens: 8)
+
+    let stepSamples = Int(1.5 * 16000)
+    var checkpoints: [Int] = []
+    var pos = stepSamples
+    while pos < allSamples.count {
+        checkpoints.append(pos)
+        pos += stepSamples
+    }
+
+    print(String(format: "=== 流式对比 [%@] 拼接 %d 句，总时长 %.1fs，%d 轮预览 + 1 轮定稿 ===",
+                 backendArg, refs.count, totalSec, checkpoints.count))
+
+    // 1. 原始全量重算
+    var basePreviewMs: [Double] = []
+    for cp in checkpoints {
+        let t0 = Date()
+        _ = model.transcribe(audio: Array(allSamples.prefix(cp)), sampleRate: 16000, language: language, maxTokens: 448, context: context)
+        basePreviewMs.append(Date().timeIntervalSince(t0) * 1000)
+    }
+    let tBaseFin = Date()
+    let baseFinal = model.transcribe(audio: allSamples, sampleRate: 16000, language: language, maxTokens: 448, context: context)
+    let baseFinalMs = Date().timeIntervalSince(tBaseFin) * 1000
+    let baseErr = editDistance(tokenize(fullRef), tokenize(baseFinal))
+    let refCount = tokenize(fullRef).count
+
+    // 2. Rolling Window（8s 块缓存 + Prefix Rollback）
+    let streamer = Qwen3StreamingTranscriber(model: model, tokenizer: tok)
+    var streamPreviewMs: [Double] = []
+    for cp in checkpoints {
+        let t0 = Date()
+        _ = try streamer.transcribeStep(samples: Array(allSamples.prefix(cp)), language: language, context: context, isFinal: false)
+        streamPreviewMs.append(Date().timeIntervalSince(t0) * 1000)
+    }
+    let tStreamFin = Date()
+    let streamFinal = try streamer.transcribeStep(samples: allSamples, language: language, context: context, isFinal: true)
+    let streamFinalMs = Date().timeIntervalSince(tStreamFin) * 1000
+    let streamErr = editDistance(tokenize(fullRef), tokenize(streamFinal))
+
+    let baseSum = basePreviewMs.reduce(0, +)
+    let streamSum = streamPreviewMs.reduce(0, +)
+    print(String(format: "原始全量:   预览总耗时=%.0fms (末轮=%.0fms) | 定稿=%.0fms | CER=%.2f%% (%d/%d)",
+                 baseSum, basePreviewMs.last ?? 0, baseFinalMs,
+                 Double(baseErr) / Double(max(refCount, 1)) * 100, baseErr, refCount))
+    print(String(format: "流式增量:   预览总耗时=%.0fms (末轮=%.0fms) | 定稿=%.0fms | CER=%.2f%% (%d/%d)",
+                 streamSum, streamPreviewMs.last ?? 0, streamFinalMs,
+                 Double(streamErr) / Double(max(refCount, 1)) * 100, streamErr, refCount))
+    print(String(format: "提速倍数:   预览总算力 %.2fx | 末轮预览 %.2fx | 松手定稿 %.2fx",
+                 baseSum / max(streamSum, 1),
+                 (basePreviewMs.last ?? 0) / max(streamPreviewMs.last ?? 1, 1),
+                 baseFinalMs / max(streamFinalMs, 1)))
+    if baseFinal != streamFinal {
+        print("差异对比:")
+        print("  REF:    \(fullRef)")
+        print("  FULL:   \(baseFinal)")
+        print("  STREAM: \(streamFinal)")
+    }
+    exit(0)
+}
 
 var backend: BenchBackend = backendArg.lowercased() == "speechanalyzer"
     ? SpeechAnalyzerBench()

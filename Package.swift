@@ -21,11 +21,19 @@ let package = Package(
                 .swiftLanguageMode(.v5)
             ]
         ),
+        // 极轻 ObjC 异常捕获桥：包裹 AVAudioEngine / installTap 等可能抛 NSException 的系统调用。
+        .target(
+            name: "AimeObjCSupport",
+            path: "Sources/AimeObjCSupport",
+            publicHeadersPath: "include"
+        ),
         // 共享核心：ASR 后端协议与实现、音频采集。app / daemon / bench 共用。
         .target(
             name: "AimeASR",
             dependencies: [
+                "AimeObjCSupport",
                 "AimeXPC",
+                .product(name: "AudioCommon", package: "qwen3-asr-swift"),
                 .product(name: "Qwen3ASR", package: "qwen3-asr-swift"),
                 .product(name: "SpeechVAD", package: "qwen3-asr-swift")
             ],
@@ -76,6 +84,10 @@ let package = Package(
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ]
+        ),
+        .testTarget(
+            name: "AimeServiceTests", dependencies: ["AimeASR", "AimeObjCSupport", "AimeXPC"],
+            path: "Tests/AimeServiceTests", swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .target(
             name: "AimeIME",

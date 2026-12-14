@@ -1,4 +1,5 @@
 import AimeUI
+import AimePinyin
 import AppKit
 import SwiftUI
 
@@ -75,7 +76,7 @@ struct MenuContent: View {
     private var statusLine: String {
         let hotkeyName = Settings.current().hotkey.displayName
         switch voice.phase {
-        case .idle: return state.modelReady ? "按住 \(hotkeyName) 说话" : "语音模型准备中…"
+        case .idle: return state.modelReady ? "按住 \(hotkeyName) 说话" : (state.modelDownloadStatus ?? "语音模型准备中…")
         case .preparingModel: return "语音模型准备中…"
         case .recording: return "正在录音…"
         case .transcribing: return "整理转写…"
@@ -88,6 +89,10 @@ struct MenuContent: View {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillTerminate(_ notification: Notification) {
+        UserDictionary.shared.waitForPendingWrites()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         AppState.shared.bootstrap()

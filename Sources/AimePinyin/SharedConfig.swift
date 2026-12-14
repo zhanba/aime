@@ -57,6 +57,22 @@ public enum SharedConfig {
         }
     }
 
+    public static func mirrorHotkeyFromApp(_ hotkeyRaw: String) {
+        if defaults.string(forKey: "voiceHotkey") != hotkeyRaw {
+            defaults.set(hotkeyRaw, forKey: "voiceHotkey")
+        }
+    }
+
+    public static var voiceHotkeyRaw: String {
+        defaults.string(forKey: "voiceHotkey") ?? "rightOption"
+    }
+
+    /// 拼音/上屏诊断内容记录开关（默认开启，便于真实准确度定位；密码框下不记录任何内容）。
+    /// 如需关闭明文仅记长度指标：defaults write com.zhanba.aime.shared debugLogContent -bool false
+    public static var debugLogContent: Bool {
+        defaults.object(forKey: "debugLogContent") as? Bool ?? true
+    }
+
     // MARK: - 语音精修
 
     public static func mirrorRefineFromApp(refineStyleRaw: String) {
@@ -153,7 +169,7 @@ public enum SharedConfig {
     public static func loadASRConfig() -> SharedASRConfig {
         let d = defaults
         return SharedASRConfig(
-            backendRaw: d.string(forKey: "asrBackend") ?? "qwen3ASR",
+            backendRaw: d.string(forKey: "asrBackend") ?? "speechAnalyzer",
             qwen3ModelID: d.string(forKey: "qwen3ModelID") ?? "aufklarer/Qwen3-ASR-0.6B-MLX-4bit",
             localeID: d.string(forKey: "localeID") ?? "zh_CN",
             bluetoothMicStrategyRaw: d.string(forKey: "bluetoothMicStrategy") ?? "",

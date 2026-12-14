@@ -32,7 +32,7 @@ struct DictionarySections: View {
         } header: {
             Text("词典")
         } footer: {
-            Text("上屏自动学习，久不用自动淡出。")
+            Text("只保存手动添加的词、明确选中的候选词，以及上屏时识别出的专名。")
         }
         .onAppear { reload() }
     }
@@ -57,7 +57,7 @@ struct DictionarySections: View {
     private func entryRow(_ entry: UserDictionary.Entry) -> some View {
         HStack {
             Text(entry.text)
-            Text(entry.source == "voice" ? "🎤" : entry.source == "manual" ? "✍️" : "⌨️")
+            Text(entry.source == "voice" ? "🎤" : entry.source == "manual" ? "✍️" : entry.source == "term" ? "🏷️" : "⌨️")
                 .font(.caption)
             Spacer()
             Text("×\(entry.count) · \(entry.lastUsed.formatted(.relative(presentation: .named)))")

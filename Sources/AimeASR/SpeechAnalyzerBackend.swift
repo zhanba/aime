@@ -31,9 +31,9 @@ public final class SpeechAnalyzerSession: ASRSession {
     private let recorder = AudioRecorder()
 
     private let stateLock = NSLock()
-    private var analyzerFormat: AVAudioFormat?
     private var converter: AVAudioConverter?
-    private var pendingBuffers: [AVAudioPCMBuffer] = []
+    private let input = OrderedInputBuffer<AVAudioPCMBuffer>()
+    private let lifetime = RecordingLifetime()
 
     private var finalizedText = ""
     private var volatileText = ""
@@ -73,118 +73,126 @@ public final class SpeechAnalyzerSession: ASRSession {
         guard let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale) else {
             throw AimeError.localeUnsupported(config.localeID)
         }
-
-        // 先启动录音：缓冲会排队等待 analyzer 就绪
-        recorder.bluetoothMicStrategy = config.bluetoothMicStrategy ?? .quickRelease
-        recorder.onBuffer = { [weak self] buffer in self?.feed(buffer) }
-        recorder.onLevel = { [weak self] level in
-            Task { @MainActor in self?.onLevel?(level) }
-        }
-        recorder.onCaptureReady = { [weak self] isBluetooth in
-            Task { @MainActor in self?.onCaptureReady?(isBluetooth) }
-        }
-        try recorder.start()
-
+        try lifetime.check()
         let transcriber = SpeechTranscriber(
-            locale: supported,
-            transcriptionOptions: [],
-            reportingOptions: [.volatileResults],
-            attributeOptions: []
-        )
-        self.transcriber = transcriber
-
-        let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
-        inputContinuation = continuation
-
-        resultsTask = Task { [weak self] in
-            do {
-                for try await result in transcriber.results {
-                    let text = String(result.text.characters)
-                    guard let self else { return }
-                    let combined = self.withState {
-                        if result.isFinal {
-                            self.finalizedText += text
-                            self.volatileText = ""
-                        } else {
-                            self.volatileText = text
-                        }
-                        return self.finalizedText + self.volatileText
-                    }
-                    await MainActor.run { self.onUpdate?(combined) }
-                }
-            } catch {
-                // 结果流因 cancel/finish 终止属正常路径；其余错误由 finish() 的调用方兜底
-            }
-        }
-
+            locale: supported, transcriptionOptions: [], reportingOptions: [.volatileResults], attributeOptions: [])
         let analyzer = SpeechAnalyzer(modules: [transcriber])
-        self.analyzer = analyzer
-        try await analyzer.start(inputSequence: stream)
+        let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
 
-        let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
-        let queued = withState {
-            analyzerFormat = format
-            let queued = pendingBuffers
-            pendingBuffers = []
-            return queued
+        do {
+            try lifetime.withActive {
+                withState {
+                    self.transcriber = transcriber
+                    self.analyzer = analyzer
+                    self.inputContinuation = continuation
+                    resultsTask = Task { [weak self] in
+                        do {
+                            for try await result in transcriber.results {
+                                guard let self, !Task.isCancelled, !self.lifetime.isCancelled else { return }
+                                let text = String(result.text.characters)
+                                let combined = self.withState {
+                                    if result.isFinal { self.finalizedText += text; self.volatileText = "" }
+                                    else { self.volatileText = text }
+                                    return self.finalizedText + self.volatileText
+                                }
+                                await MainActor.run { self.onUpdate?(combined) }
+                            }
+                        } catch { /* Finalization/cancellation owns error reporting. */ }
+                    }
+                }
+                recorder.bluetoothMicStrategy = config.bluetoothMicStrategy ?? .quickRelease
+                recorder.onBuffer = { [weak self] buffer in self?.feed(buffer) }
+                recorder.onLevel = { [weak self] level in Task { @MainActor in self?.onLevel?(level) } }
+                recorder.onCaptureReady = { [weak self] bluetooth in Task { @MainActor in self?.onCaptureReady?(bluetooth) } }
+                try recorder.start()
+            }
+            if let hotwords = config.hotwords, !hotwords.isEmpty {
+                // 热词偏置：专有名词/中英混说术语。设置失败不影响识别本身。
+                let context = AnalysisContext()
+                context.contextualStrings[.general] = hotwords
+                try? await analyzer.setContext(context)
+            }
+            let format = try await withTimeout(seconds: 20) {
+                try await analyzer.start(inputSequence: stream)
+                return await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
+            }
+            try lifetime.check()
+            guard let format else { throw AimeError.transcriberNotReady }
+            input.activate { [weak self] buffer in
+                self?.convertAndYield(buffer, format: format, continuation: continuation)
+            }
+        } catch {
+            await cancel()
+            throw error
         }
-        for buffer in queued { convertAndYield(buffer) }
     }
 
-    /// 音频线程调用。
+    /// Own the callback's bytes before moving work off the audio thread.
     private func feed(_ buffer: AVAudioPCMBuffer) {
-        stateLock.lock()
-        if analyzerFormat == nil {
-            pendingBuffers.append(buffer)
-            stateLock.unlock()
-            return
+        guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { return }
+        copy.frameLength = buffer.frameLength
+        let source = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+        let destination = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+        for (from, to) in zip(source, destination) {
+            if let sourceData = from.mData, let targetData = to.mData {
+                memcpy(targetData, sourceData, Int(min(from.mDataByteSize, to.mDataByteSize)))
+            }
         }
-        stateLock.unlock()
-        convertAndYield(buffer)
+        input.append(copy)
+    }
+
+    public func updateContext(contextHint: String?, hotwords: [String]?) {
+        guard let hotwords, !hotwords.isEmpty else { return }
+        guard let analyzer = withState({ self.analyzer }) else { return }
+        Task {
+            guard !self.lifetime.isCancelled else { return }
+            let context = AnalysisContext()
+            context.contextualStrings[.general] = hotwords
+            try? await analyzer.setContext(context)
+        }
     }
 
     public func finish() async throws -> ASRResult {
         let began = Date()
         recorder.stop()
-        inputContinuation?.finish()
-        try await withTimeout(seconds: 10) { [analyzer] in
-            try await analyzer?.finalizeAndFinishThroughEndOfInput()
+        let (analyzer, continuation, results) = withState { (self.analyzer, inputContinuation, resultsTask) }
+        input.finish { continuation?.finish() }
+        do {
+            try await withTimeout(seconds: 10) {
+                try await analyzer?.finalizeAndFinishThroughEndOfInput()
+                await results?.value
+            }
+            try lifetime.check()
+        } catch {
+            await cancel()
+            throw error
         }
-        await resultsTask?.value
-        let text = withState {
-            (finalizedText + volatileText).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
+        let text = withState { (finalizedText + volatileText).trimmingCharacters(in: .whitespacesAndNewlines) }
         DiagLog.log(String(format: "定稿：文本%d字 耗时%.0fms", text.count, Date().timeIntervalSince(began) * 1000))
         return ASRResult(text: text, segments: nil)
     }
 
     public func cancel() async {
-        recorder.stop()
-        inputContinuation?.finish()
-        resultsTask?.cancel()
-        await analyzer?.cancelAndFinishNow()
+        lifetime.cancel { recorder.stop() }
+        let (analyzer, continuation, results) = withState { (self.analyzer, inputContinuation, resultsTask) }
+        input.finish { continuation?.finish() }
+        results?.cancel()
+        // The microphone is already stopped. A stuck system teardown cannot hold the lease forever.
+        try? await withTimeout(seconds: 2) { await analyzer?.cancelAndFinishNow() }
     }
 
-    private func convertAndYield(_ buffer: AVAudioPCMBuffer) {
-        stateLock.lock()
-        guard let format = analyzerFormat else {
-            stateLock.unlock()
-            return
-        }
+    /// Only OrderedInputBuffer's serial queue touches converter or yields audio.
+    private func convertAndYield(_ buffer: AVAudioPCMBuffer, format: AVAudioFormat,
+                                 continuation: AsyncStream<AnalyzerInput>.Continuation) {
         if buffer.format == format {
-            stateLock.unlock()
-            inputContinuation?.yield(AnalyzerInput(buffer: buffer))
+            continuation.yield(AnalyzerInput(buffer: buffer))
             return
         }
         if converter == nil || converter?.inputFormat != buffer.format {
             converter = AVAudioConverter(from: buffer.format, to: format)
             converter?.primeMethod = .none
         }
-        guard let converter else {
-            stateLock.unlock()
-            return
-        }
-        stateLock.unlock()
+        guard let converter else { return }
 
         let ratio = format.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 16
@@ -201,6 +209,6 @@ public final class SpeechAnalyzerSession: ASRSession {
             return buffer
         }
         guard conversionError == nil, output.frameLength > 0 else { return }
-        inputContinuation?.yield(AnalyzerInput(buffer: output))
+        continuation.yield(AnalyzerInput(buffer: output))
     }
 }

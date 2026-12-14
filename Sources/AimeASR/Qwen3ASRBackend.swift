@@ -1,3 +1,4 @@
+import AudioCommon
 import AVFoundation
 import MLX
 import Qwen3ASR
@@ -32,17 +33,24 @@ public final class Qwen3ASRBackend: ASRBackend {
 /// 持有已加载的模型（ASR + Silero VAD）并串行化推理。
 actor Qwen3Inference {
     private var model: Qwen3ASRModel?
+    private var tokenizer: Qwen3Tokenizer?
+    private var streamer: Qwen3StreamingTranscriber?
     private var loadedModelID: String?
     private var vad: SileroVADModel?
     private var lastUsed = Date()
+    /// 最近一次真正执行 GPU 推理（warmup 或 transcribe）的时间；用于跳过短间隔内的重复预热。
+    private var lastGPUInference: Date?
     private var idleWatchdog: Task<Void, Never>?
 
     /// 闲置超过该时长就卸载模型释放显存（1.7B-8bit 约 2GB wired）。
     /// 下次录音 start 的自愈加载会重载（页缓存热时 ~0.5s，藏进 prepare 窗口）。
     /// 录音进行中 partial 循环持续 transcribe，lastUsed 一直新鲜，不会被误卸。
     private static let idleUnloadTimeout: TimeInterval = 30 * 60
+    /// 距离上次 GPU 推理短于该时长视为仍处于热态，跳过每次录音开头的重复 warmup（省 ~100–220ms）。
+    private static let warmupFreshnessSeconds: TimeInterval = 180
 
     func load(modelID: String, progressHandler: @escaping (Double, String) -> Void) async throws {
+        try Task.checkCancellation()
         lastUsed = Date()
         if loadedModelID == modelID, model != nil { return }
         // MLX 默认不设 buffer 缓存上限，释放的中间张量全部滞留缓存池，
@@ -50,16 +58,27 @@ actor Qwen3Inference {
         Memory.cacheLimit = 256 * 1024 * 1024
         DiagLog.log("加载模型 \(modelID)")
         model = nil // 先释放旧模型再加载，避免两份权重同时驻留
+        tokenizer = nil
+        streamer = nil
         loadedModelID = nil
+        lastGPUInference = nil
+        let cacheDir = ModelStore.modelDir(for: modelID)
         let loaded = try await Qwen3ASRModel.fromPretrained(
             modelId: modelID,
-            cacheDir: ModelStore.modelDir(for: modelID),
+            cacheDir: cacheDir,
             offlineMode: ModelStore.hasWeights(for: modelID),
             progressHandler: progressHandler
         )
         model = loaded
         loadedModelID = modelID
-        DiagLog.log("模型加载完成 \(modelID)")
+        // 加载 tokenizer 供增量流式（8s 块缓存 + Prefix Rollback）复用；缺失时透明回退整段转写
+        let vocabURL = cacheDir.appendingPathComponent("vocab.json")
+        if FileManager.default.fileExists(atPath: vocabURL.path) {
+            let tok = Qwen3Tokenizer()
+            try? tok.load(from: vocabURL)
+            tokenizer = tok
+        }
+        DiagLog.log("模型加载完成 \(modelID)（流式增量=\(tokenizer != nil ? "就绪" : "回退全量")）")
         startIdleWatchdog()
     }
 
@@ -77,7 +96,10 @@ actor Qwen3Inference {
     private func unloadIfIdle() {
         guard model != nil, Date().timeIntervalSince(lastUsed) >= Self.idleUnloadTimeout else { return }
         model = nil
+        tokenizer = nil
+        streamer = nil
         loadedModelID = nil
+        lastGPUInference = nil
         Memory.clearCache()
         DiagLog.log(String(format: "闲置超 %d 分钟，卸载 ASR 模型（剩余显存 active=%dMB cache=%dMB）",
                            Int(Self.idleUnloadTimeout / 60),
@@ -98,12 +120,16 @@ actor Qwen3Inference {
 
     /// 预热：用 0.3s 静音跑一次小推理。MLX 惰性加载下首次真正推理才触发 Metal
     /// 内核编译与权重上载（可达秒级），且闲置几分钟后 GPU 驻留会被系统回收、
-    /// 再推理又慢一拍。因此除加载后调用外，每次录音开始也轻触一次：热态只花
-    /// ~100–200ms，正好藏进首轮 partial 的等待窗口，保证首字不吃冷启动成本。
-    func warmup() {
-        guard let model else { return }
-        lastUsed = Date()
-        let began = Date()
+    /// 再推理又慢一拍。距上次 GPU 推理不足 3 分钟视为仍处于热态，跳过重复预热，
+    /// 避免阻塞首轮预览和短录音定稿。
+    func warmup(force: Bool = false) {
+        guard !Task.isCancelled, let model else { return }
+        let now = Date()
+        if !force, let last = lastGPUInference, now.timeIntervalSince(last) < Self.warmupFreshnessSeconds {
+            return
+        }
+        lastUsed = now
+        let began = now
         _ = model.transcribe(
             audio: [Float](repeating: 0, count: 4800),
             sampleRate: 16000,
@@ -111,19 +137,77 @@ actor Qwen3Inference {
             maxTokens: 8,
             context: nil
         )
+        lastGPUInference = Date()
         DiagLog.log(String(format: "模型预热完成 耗时%.0fms", Date().timeIntervalSince(began) * 1000))
+    }
+
+    func beginStream() {
+        guard let model, let tokenizer else {
+            streamer = nil
+            return
+        }
+        streamer = Qwen3StreamingTranscriber(model: model, tokenizer: tokenizer)
+    }
+
+    func endStream() {
+        streamer = nil
+    }
+
+    func rollbackStreamingStep() {
+        streamer?.rollbackLastStep()
+    }
+
+    func resetStreamingPrefix() {
+        streamer?.resetPrefix()
     }
 
     func transcribe(samples: [Float], language: String?, context: String?) throws -> String {
         guard let model else { throw AimeError.transcriberNotReady }
         lastUsed = Date()
-        return model.transcribe(
+        let result = model.transcribe(
             audio: samples,
             sampleRate: 16000,
             language: language,
             maxTokens: 448,
             context: context
         )
+        lastGPUInference = Date()
+        return result
+    }
+
+    func transcribeStreaming(
+        samples: [Float],
+        language: String?,
+        context: String?,
+        isFinal: Bool
+    ) throws -> (text: String, stats: Qwen3StreamingTranscriber.StepStats?) {
+        guard let model else { throw AimeError.transcriberNotReady }
+        lastUsed = Date()
+        if streamer == nil, let tokenizer {
+            streamer = Qwen3StreamingTranscriber(model: model, tokenizer: tokenizer)
+        }
+        let text: String
+        let stats: Qwen3StreamingTranscriber.StepStats?
+        if let streamer {
+            text = try streamer.transcribeStep(
+                samples: samples,
+                language: language,
+                context: context,
+                isFinal: isFinal
+            )
+            stats = streamer.lastStepStats
+        } else {
+            text = model.transcribe(
+                audio: samples,
+                sampleRate: 16000,
+                language: language,
+                maxTokens: 448,
+                context: context
+            )
+            stats = nil
+        }
+        lastGPUInference = Date()
+        return (text, stats)
     }
 
     /// W3 前置过滤：掐首尾静音（带 padding），全静音返回 nil。
@@ -176,7 +260,7 @@ public final class Qwen3ASRSession: ASRSession {
     /// 进程内加载，之后会话又路由到 daemon），本进程模型可能是 nil。start 时幂等
     /// 补加载（已加载时是 no-op），finish 转写前 await，杜绝 transcriberNotReady。
     private var prepareTask: Task<Void, Error>?
-    private var cancelled = false
+    private let lifetime = RecordingLifetime()
 
     private static let targetFormat = AVAudioFormat(
         commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false
@@ -196,25 +280,47 @@ public final class Qwen3ASRSession: ASRSession {
         return samples
     }
 
+    private func currentContextHint() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return contextHint
+    }
+
+    public func updateContext(contextHint: String?, hotwords: [String]?) {
+        guard let contextHint, !contextHint.isEmpty else { return }
+        lock.lock()
+        self.contextHint = contextHint
+        lock.unlock()
+    }
+
     public func start(config: ASRSessionConfig) async throws {
-        language = Self.languageHint(for: config.localeID)
-        contextHint = config.contextHint
-        let modelID = config.qwen3ModelID
-        prepareTask = Task { [inference] in
-            try await inference.load(modelID: modelID) { _, _ in }
-            try await inference.loadVAD()
-            await inference.warmup()
+        try lifetime.withActive {
+            language = Self.languageHint(for: config.localeID)
+            lock.lock()
+            contextHint = config.contextHint
+            lock.unlock()
+            let modelID = config.qwen3ModelID
+            prepareTask = Task { [inference] in
+                try Task.checkCancellation()
+                try await inference.load(modelID: modelID) { _, _ in }
+                try Task.checkCancellation()
+                try await inference.loadVAD()
+                try Task.checkCancellation()
+                await inference.warmup()
+                try Task.checkCancellation()
+                await inference.beginStream()
+            }
+            recorder.bluetoothMicStrategy = config.bluetoothMicStrategy ?? .quickRelease
+            recorder.onBuffer = { [weak self] buffer in self?.feed(buffer) }
+            recorder.onLevel = { [weak self] level in
+                Task { @MainActor in self?.onLevel?(level) }
+            }
+            recorder.onCaptureReady = { [weak self] isBluetooth in
+                Task { @MainActor in self?.onCaptureReady?(isBluetooth) }
+            }
+            try recorder.start()
+            startPartialLoop()
         }
-        recorder.bluetoothMicStrategy = config.bluetoothMicStrategy ?? .quickRelease
-        recorder.onBuffer = { [weak self] buffer in self?.feed(buffer) }
-        recorder.onLevel = { [weak self] level in
-            Task { @MainActor in self?.onLevel?(level) }
-        }
-        recorder.onCaptureReady = { [weak self] isBluetooth in
-            Task { @MainActor in self?.onCaptureReady?(isBluetooth) }
-        }
-        try recorder.start()
-        startPartialLoop()
     }
 
     private func feed(_ buffer: AVAudioPCMBuffer) {
@@ -229,35 +335,59 @@ public final class Qwen3ASRSession: ASRSession {
         recorder.stop()
         partialTask?.cancel()
         let snapshot = snapshotSamples()
-        // 样本不足直接返回，不 await 模型（误触时不被预热/加载拖慢）
+        // 样本不足直接返回并取消未完成的加载/预热，不让极短误触在后台拉起 1.7B 模型
         guard snapshot.count >= Self.minSampleCount else {
+            prepareTask?.cancel()
+            await inference.endStream()
             DiagLog.log("定稿：样本不足 \(snapshot.count)，返回空")
-            return ASRResult(text: "", segments: nil)
+            return ASRResult(text: "", segments: nil, discardPreview: true)
         }
         if let prepareTask {
             try await prepareTask.value
         }
-        // W3：VAD 前置——掐首尾静音，纯静音直接返回空（不喂给 LLM ASR，杜绝幻觉）
-        guard let trimmed = await inference.vadTrim(samples: snapshot),
-              trimmed.count >= Self.minSampleCount
-        else {
-            DiagLog.log("定稿：VAD 判定纯静音（样本=\(snapshot.count)），返回空")
-            return ASRResult(text: "", segments: nil)
+        try lifetime.check()
+        var finalStats: Qwen3StreamingTranscriber.StepStats?
+        let result: ASRResult
+        do {
+            result = try await Self.recognizeSpeech(
+                samples: snapshot,
+                trim: { await self.inference.vadTrim(samples: $0) },
+                transcribe: {
+                    let (text, stats) = try await self.inference.transcribeStreaming(
+                        samples: $0, language: self.language, context: self.currentContextHint(), isFinal: true)
+                    finalStats = stats
+                    return text
+                },
+                retryFresh: { speech in
+                    guard (finalStats?.prefixTokensReused ?? 0) > 0 else { return nil }
+                    await self.inference.resetStreamingPrefix()
+                    DiagLog.log("定稿：复用前缀结果被判异常，清空前缀重试全量解码")
+                    let (text, stats) = try await self.inference.transcribeStreaming(
+                        samples: speech, language: self.language, context: self.currentContextHint(), isFinal: true)
+                    finalStats = stats
+                    return text
+                }
+            )
+            await inference.endStream()
+        } catch {
+            await inference.endStream()
+            throw error
         }
-        let text = try await inference.transcribe(
-            samples: trimmed, language: language, context: contextHint
-        )
-        let cleaned = Self.sanitize(text, sampleCount: trimmed.count)
-        DiagLog.log(String(format: "定稿：样本=%d VAD后=%d 原文%d字 清理后%d字 耗时%.0fms",
-                           snapshot.count, trimmed.count, text.count, cleaned.count,
-                           Date().timeIntervalSince(began) * 1000))
-        return ASRResult(text: cleaned, segments: nil)
+        try lifetime.check()
+        let statsNote = finalStats.map {
+            " 缓存块=\($0.cachedBlocksReused) 复用前缀=\($0.prefixTokensReused) 新生成=\($0.generatedTokens)"
+        } ?? ""
+        DiagLog.log(String(format: "定稿：样本=%d 文本%d字 丢弃预览=%@ 耗时%.0fms%@",
+                           snapshot.count, result.text.count, result.discardPreview == true ? "true" : "false",
+                           Date().timeIntervalSince(began) * 1000, statsNote))
+        return result
     }
 
     public func cancel() async {
-        cancelled = true
-        recorder.stop()
+        lifetime.cancel { recorder.stop() }
         partialTask?.cancel()
+        prepareTask?.cancel()
+        await inference.endStream()
     }
 
     // MARK: - 实时预览
@@ -274,28 +404,73 @@ public final class Qwen3ASRSession: ASRSession {
             var lastCount = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
-                guard let self, !Task.isCancelled, !self.cancelled else { return }
+                guard let self, !Task.isCancelled, !self.lifetime.isCancelled else { return }
                 let snapshot = self.snapshotSamples()
                 // 新增不足 0.25s 就跳过这一轮
                 guard snapshot.count >= Self.minSampleCount, snapshot.count - lastCount > 4000 else { continue }
                 lastCount = snapshot.count
                 let began = Date()
-                guard let text = try? await self.inference.transcribe(
-                    samples: snapshot, language: self.language, context: self.contextHint
+                var stepStats: Qwen3StreamingTranscriber.StepStats?
+                guard let result = try? await Self.recognizeSpeech(
+                    samples: snapshot,
+                    trim: { await self.inference.vadTrim(samples: $0) },
+                    transcribe: {
+                        let (text, stats) = try await self.inference.transcribeStreaming(
+                            samples: $0, language: self.language, context: self.currentContextHint(), isFinal: false)
+                        stepStats = stats
+                        return text
+                    },
+                    onRejected: {
+                        await self.inference.rollbackStreamingStep()
+                    }
                 ) else { continue }
                 let cost = Date().timeIntervalSince(began)
                 interval = max(0.6, cost * 1.5)
-                guard !Task.isCancelled, !self.cancelled else { return }
-                let cleaned = Self.sanitize(text, sampleCount: snapshot.count)
-                DiagLog.log(String(format: "预览：样本=%d 耗时%.0fms 文本%d字", snapshot.count, cost * 1000, cleaned.count))
-                if !cleaned.isEmpty {
-                    await MainActor.run { self.onUpdate?(cleaned) }
+                guard !Task.isCancelled, !self.lifetime.isCancelled else { return }
+                let cleaned = result.text
+                let statsNote = stepStats.map {
+                    " 块=\($0.cachedBlocksReused)+\($0.newBlocksEncoded) 缀=\($0.prefixTokensReused) 生=\($0.generatedTokens)"
+                } ?? ""
+                DiagLog.log(String(format: "预览：样本=%d 耗时%.0fms 文本%d字%@", snapshot.count, cost * 1000, cleaned.count, statsNote))
+                await MainActor.run {
+                    guard !Task.isCancelled, !self.lifetime.isCancelled else { return }
+                    self.onUpdate?(cleaned)
                 }
             }
         }
     }
 
     // MARK: - 工具
+
+    /// Preview and final recognition must share the same speech gate. Closures
+    /// let regression tests exercise the production policy without a microphone/model.
+    /// When `sanitize` rejects a hallucinated output, `onRejected` rolls back streaming
+    /// prefix state (preview) or `retryFresh` retries a clean full decode (final).
+    static func recognizeSpeech(
+        samples: [Float],
+        trim: ([Float]) async -> [Float]?,
+        transcribe: ([Float]) async throws -> String,
+        onRejected: (() async -> Void)? = nil,
+        retryFresh: (([Float]) async throws -> String?)? = nil
+    ) async throws -> ASRResult {
+        try Task.checkCancellation()
+        guard samples.count >= minSampleCount,
+              let speech = await trim(samples), speech.count >= minSampleCount else {
+            return ASRResult(text: "", segments: nil, discardPreview: true)
+        }
+        try Task.checkCancellation()
+        let text = try await transcribe(speech)
+        try Task.checkCancellation()
+        var cleaned = sanitize(text, sampleCount: speech.count)
+        if cleaned.isEmpty {
+            await onRejected?()
+            if let retryFresh, let freshText = try await retryFresh(speech) {
+                try Task.checkCancellation()
+                cleaned = sanitize(freshText, sampleCount: speech.count)
+            }
+        }
+        return ASRResult(text: cleaned, segments: nil, discardPreview: cleaned.isEmpty)
+    }
 
     private func convert(_ buffer: AVAudioPCMBuffer) -> [Float]? {
         if converter == nil || converter?.inputFormat != buffer.format {

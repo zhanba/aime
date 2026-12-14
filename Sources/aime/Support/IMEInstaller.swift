@@ -1,3 +1,4 @@
+import AimePinyin
 import AppKit
 import Carbon
 import Foundation
@@ -62,7 +63,9 @@ enum IMEInstaller {
             try install()
             NSLog("aime: 输入法副本已自动更新到内嵌版本")
         } catch {
-            NSLog("aime: 输入法副本自动更新失败：\(error.localizedDescription)")
+            let message = "输入法副本自动更新失败：\(error.localizedDescription)"
+            NSLog("aime: %@", message)
+            ErrorLog.log(message)
         }
     }
 

@@ -29,10 +29,14 @@ public struct ASRSegment: Codable, Sendable {
 public struct ASRResult: Codable, Sendable {
     public var text: String
     public var segments: [ASRSegment]?
+    /// Explicit rejection (silence/invalid recognition) must not revive a preview.
+    /// Missing in older replies; nil preserves the existing empty-result fallback.
+    public var discardPreview: Bool?
 
-    public init(text: String, segments: [ASRSegment]?) {
+    public init(text: String, segments: [ASRSegment]?, discardPreview: Bool? = nil) {
         self.text = text
         self.segments = segments
+        self.discardPreview = discardPreview
     }
 }
 
@@ -44,6 +48,9 @@ public struct ASRSessionConfig: Codable, Sendable {
     /// 识别偏置上下文（光标前文本/用户词库）。支持的后端（Qwen3-ASR）注入模型
     /// system 槽位，不支持的后端忽略。
     public var contextHint: String?
+    /// 识别热词（光标前文本里的术语 + 用户词库自动挑出的专有词）。SpeechAnalyzer
+    /// 作为 contextualStrings 注入；Optional 以兼容旧版 JSON。
+    public var hotwords: [String]?
     /// 蓝牙耳机收音策略。Optional 以兼容旧版 JSON（缺键解码为 nil），
     /// 读取方按 .quickRelease 处理。
     public var bluetoothMicStrategy: BluetoothMicStrategy?
@@ -53,13 +60,26 @@ public struct ASRSessionConfig: Codable, Sendable {
         localeID: String,
         qwen3ModelID: String,
         contextHint: String? = nil,
+        hotwords: [String]? = nil,
         bluetoothMicStrategy: BluetoothMicStrategy? = nil
     ) {
         self.backend = backend
         self.localeID = localeID
         self.qwen3ModelID = qwen3ModelID
         self.contextHint = contextHint
+        self.hotwords = hotwords
         self.bluetoothMicStrategy = bluetoothMicStrategy
+    }
+}
+
+/// 会话启动后异步补充的上下文与热词，避免读屏/词库提取阻塞麦克风启动。
+public struct ASRSessionContext: Codable, Sendable {
+    public var contextHint: String?
+    public var hotwords: [String]?
+
+    public init(contextHint: String? = nil, hotwords: [String]? = nil) {
+        self.contextHint = contextHint
+        self.hotwords = hotwords
     }
 }
 
@@ -113,4 +133,3 @@ public enum AimeError: LocalizedError {
         }
     }
 }
-

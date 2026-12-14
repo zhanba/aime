@@ -43,7 +43,9 @@ public final class GramModel {
         let count = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self) }
         let entryCount = Int(UInt32(littleEndian: count))
         let offsetsEnd = 12 + (entryCount + 1) * 4
-        guard entryCount > 0, data.count > offsetsEnd else { return nil }
+        guard entryCount > 0,
+              BinaryRecords.validate(data, table: 12, count: entryCount, minimum: 5) == data.count
+        else { return nil }
         let nsData = data as NSData
         self.data = nsData
         self.bytes = nsData.bytes
@@ -256,6 +258,6 @@ public final class GramModel {
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true
         )
-        try file.write(to: url, options: .atomic)
+        try BinaryResource.install(file, to: url) { GramModel(url: $0) != nil }
     }
 }

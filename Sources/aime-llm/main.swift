@@ -51,6 +51,7 @@ var beamWidth = 32
 var priorW = 0.0
 var fuzzyPenalty = 3.0
 var rarePenalty = 3.0
+var boundaryWeight = 0.5
 var limit: Int?
 var outPath: String?
 var probeMode = false
@@ -74,6 +75,7 @@ while !args.isEmpty {
     case "--prior": priorW = Double(args.removeFirst()) ?? 0.2
     case "--fuzzy-penalty": fuzzyPenalty = Double(args.removeFirst()) ?? 2.0
     case "--rare-penalty": rarePenalty = Double(args.removeFirst()) ?? 3.0
+    case "--boundary-weight": boundaryWeight = Double(args.removeFirst()) ?? 0.0
     case "--limit": limit = Int(args.removeFirst())
     case "--out": outPath = args.removeFirst()
     case "--probe": probeMode = true
@@ -116,6 +118,7 @@ decoder.beamWidth = beamWidth
 decoder.priorWeight = priorW
 decoder.fuzzyPenalty = fuzzyPenalty
 decoder.rareReadingPenalty = rarePenalty
+decoder.boundaryWeight = boundaryWeight
 if let neutralMax { decoder.neutralPrefixMaxSyllables = neutralMax }
 FileHandle.standardError.write(Data("模型加载 \(String(format: "%.1f", Date().timeIntervalSince(began)))s（\(resolvedModelDir.path)）\n".utf8))
 

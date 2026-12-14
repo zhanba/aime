@@ -48,6 +48,7 @@ public struct SentenceComposer {
     /// nil = 关（评测/单测确定性）；IME 进程注入 UserDictionary 评分。
     public var userScore: ((String) -> Double)?
     public var userDictionary: UserDictionary?
+    var cancellationCheck: () -> Bool = { false }
 
     public init(
         lexicon: Lexicon, gram: GramModel? = nil, gramWeight: Double = 0.3,
@@ -88,6 +89,7 @@ public struct SentenceComposer {
         var length = 0
         var typedLength = 0
         while !frontier.isEmpty, start + length < syllables.count, length < maxLength {
+            guard !cancellationCheck() else { return [] }
             let syllable = syllables[start + length]
             typedLength += syllable.typed.count
             var next: [(String, Double, Bool)] = []
@@ -161,6 +163,7 @@ public struct SentenceComposer {
         dp[0] = [Cell(score: 0, previous: 0, previousBeam: 0, word: "", tail: seedTail)]
 
         for position in 0 ..< count where !dp[position].isEmpty {
+            guard !cancellationCheck() else { return [] }
             var edges = wordMatches(syllables: syllables, from: position)
             // 兜底：该位置无任何词（如 partial 尾巴）→ 音节原文透传
             if !edges.contains(where: { $0.syllableCount == 1 }) {
@@ -186,8 +189,11 @@ public struct SentenceComposer {
                 for (beamIndex, cell) in dp[position].enumerated() {
                     var transition = 0.0
                     if let gram {
-                        // 种子转移（位置 0 且有上下文）独立权重；基线偏移每路径恰一次，排序可消
-                        let weight = (position == 0 && seedTail != "#") ? contextGramWeight : gramWeight
+                        // 种子转移（位置 0 且有上下文）：单音节输入无拆词风险，吃满 contextGramWeight；
+                        // 多音节输入（≥2 音节）封顶到 0.5，既保留同长度整词消歧（如 养了+yizhi→一只），
+                        // 又防止首字偶然命中搭配（如「一些+与」「这样+一」「不需要+行」）击穿 λ / fuzzyEdgePenalty 撕碎整词。
+                        let seedWeight = count == 1 ? contextGramWeight : min(contextGramWeight, 0.5)
+                        let weight = (position == 0 && seedTail != "#") ? seedWeight : gramWeight
                         transition = weight * gram.score(
                             context: cell.tail, word: edge.word, isRear: target == count
                         )
@@ -243,8 +249,30 @@ public final class PinyinEngine {
     public private(set) var gram: GramModel?
     private var composer: SentenceComposer?
 
-    public init(lexiconURL: URL = Lexicon.defaultURL, gramURL: URL = GramModel.defaultURL) {
-        reloadLexicon(from: lexiconURL, gramURL: gramURL)
+    public init(lexiconURL: URL = Lexicon.defaultURL, gramURL: URL = GramModel.defaultURL,
+                loadResources: Bool = true) {
+        self.lexiconURL = lexiconURL
+        self.gramURL = gramURL
+        if loadResources { reloadLexicon(from: lexiconURL, gramURL: gramURL) }
+    }
+
+    /// Resource mappings are immutable; only the receiving worker mutates this engine.
+    public func snapshot() -> PinyinEngine {
+        let copy = PinyinEngine(lexiconURL: lexiconURL, gramURL: gramURL, loadResources: false)
+        copy.lexicon = lexicon
+        copy.gram = gram
+        copy.lambda = lambda
+        copy.singleCharDamp = singleCharDamp
+        copy.fuzzyEdgePenalty = fuzzyEdgePenalty
+        copy.gramWeight = gramWeight
+        copy.contextGramWeight = contextGramWeight
+        copy.beamWidth = beamWidth
+        copy.composer = composer
+        copy.loadedMTime = loadedMTime
+        copy.loadedGramMTime = loadedGramMTime
+        copy.userScoreProvider = userScoreProvider
+        if let userDictionary { copy.userDictionary = userDictionary.snapshot() }
+        return copy
     }
 
     /// 调参入口（CLI 扫参用）。默认 λ=16/damp=3 来自 560 句测试集扫参
@@ -299,8 +327,18 @@ public final class PinyinEngine {
     public func reloadLexicon(from url: URL = Lexicon.defaultURL, gramURL: URL = GramModel.defaultURL) {
         lexiconURL = url
         self.gramURL = gramURL
-        lexicon = Lexicon(url: url)
-        gram = GramModel(url: gramURL)
+        var newLexicon = Lexicon(url: url)
+        var newGram = GramModel(url: gramURL)
+        if newLexicon == nil, FileManager.default.fileExists(atPath: url.path) {
+            newLexicon = lexicon ?? Lexicon(url: url.appendingPathExtension("previous"))
+        }
+        if newGram == nil, FileManager.default.fileExists(atPath: gramURL.path) {
+            newGram = gram ?? GramModel(url: gramURL.appendingPathExtension("previous"))
+        }
+        // Recover independently: optional gram corruption must not disable a valid lexicon.
+        // Missing files intentionally stay nil, even when a rollback copy exists.
+        lexicon = newLexicon
+        gram = newGram
         loadedMTime = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
         loadedGramMTime = (try? FileManager.default.attributesOfItem(atPath: gramURL.path)[.modificationDate]) as? Date
         composer = lexicon.map {
@@ -343,13 +381,16 @@ public final class PinyinEngine {
     /// context = 已上屏光标前文（可含任意文本）：取末尾连续汉字段作语法查询种子，
     /// 整句 beam 与词候选排序共用。空 = 句首行为，与旧版逐位一致。
     public func analyze(
-        _ raw: String, fuzzyRuleIDs: Set<String> = FuzzyRule.defaultEnabled, context: String = ""
+        _ raw: String, fuzzyRuleIDs: Set<String> = FuzzyRule.defaultEnabled, context: String = "",
+        isCancelled: @escaping () -> Bool = { false }
     ) -> Result {
         let segments = PinyinSegmenter.segment(raw, enabledFuzzyRuleIDs: fuzzyRuleIDs)
         let contextSeed = Self.trailingHan(context)
-        guard let composer else {
+        guard var composer else {
             return Result(segments: segments, localSentence: nil, wordCandidates: [])
         }
+
+        composer.cancellationCheck = isCancelled
 
         // 本地整句：拼音段（含边界歧义变体）多路 Viterbi 择优，literal 段透传。
         // 拼音段取 n-best（主切分+变体合并去重）：首名进整句，次优做句级备选。
@@ -360,6 +401,7 @@ public final class PinyinEngine {
         var pinyinPartOptions: [String] = []
         var pinyinPartNBest: [String] = []
         for segment in segments {
+            guard !isCancelled() else { return Result(segments: [], localSentence: nil, wordCandidates: []) }
             switch segment.kind {
             case .literal(let text):
                 parts.append(text)
@@ -434,10 +476,11 @@ public final class PinyinEngine {
                 var rank = candidate.score + Double(candidate.syllableCount) * 4
                     - (candidate.usedFuzzy ? 2.5 : 0)
                     - (candidate.syllableCount == 1 ? 2.5 : 0)
-                // 上下文搭配加成：与整句 beam 的种子转移同一权重，减 nonCollocation 归零基线
-                // ——无搭配的候选排序与无上下文时完全一致（「提」后 jiao：交 顶上，叫/教 不动）
+                // 上下文搭配加成：单音节输入吃满 contextGramWeight（「提」+jiao → 交 顶上）；
+                // 多音节输入封顶到 0.5，避免单字/模糊词靠首字搭配挤掉精确整词。
                 if !contextSeed.isEmpty, let gram {
-                    rank += contextGramWeight
+                    let seedWeight = syllables.count == 1 ? contextGramWeight : min(contextGramWeight, 0.5)
+                    rank += seedWeight
                         * (gram.score(context: contextSeed, word: candidate.word, isRear: false)
                             - gram.penalties.nonCollocation)
                 }
